@@ -241,7 +241,8 @@ WebConfig::WebConfig(WiFiManager &wm_ref)
       //custom_bot_chat_id("bot_chat_id", "Telegram bot chat ID"),
       custom_lat("latitude", "Latitude for Open-Meteo (e.g. \"47.2329\")"),
       custom_long("longitude", "Longitude for Open-Meteo (e.g. \"39.7075\")"),
-      custom_gmt_offset("gmt_offset_sec", "GMT offset seconds (e.g. \"10800\")")
+      custom_gmt_offset("gmt_offset_sec", "GMT offset seconds (e.g. \"10800\")"),
+      custom_ota_url("ota_url", "OTA manifest URL (empty = disabled)", "", 96)
 {
   wm.addParameter(&custom_mqtt_server);
   wm.addParameter(&custom_mqtt_port);
@@ -253,6 +254,7 @@ WebConfig::WebConfig(WiFiManager &wm_ref)
   wm.addParameter(&custom_lat);
   wm.addParameter(&custom_long);
   wm.addParameter(&custom_gmt_offset);
+  wm.addParameter(&custom_ota_url);
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +295,7 @@ void WebConfig::process_autoconnect_or_config(bool f_on_demand)
     ESP_LOGI(TAG, "  latitude       : %s", cfg.latitude);
     ESP_LOGI(TAG, "  longitude      : %s", cfg.longitude);
     ESP_LOGI(TAG, "  gmt_offset_sec : %s", cfg.gmt_offset_sec);
+    ESP_LOGI(TAG, "  ota_manifest_url: %s", cfg.ota_manifest_url);
   }
 
   // Обновить значения параметров WiFiManager из конфигурации
@@ -306,6 +309,7 @@ void WebConfig::process_autoconnect_or_config(bool f_on_demand)
   custom_lat.setValue(cfg.latitude, sizeof(cfg.latitude));
   custom_long.setValue(cfg.longitude, sizeof(cfg.longitude));
   custom_gmt_offset.setValue(cfg.gmt_offset_sec, sizeof(cfg.gmt_offset_sec));
+  custom_ota_url.setValue(cfg.ota_manifest_url, sizeof(cfg.ota_manifest_url));
 
   bool needPortal = f_on_demand || !configOk;
 
@@ -354,6 +358,7 @@ void WebConfig::process_autoconnect_or_config(bool f_on_demand)
   snprintf(cfg.latitude, sizeof(cfg.latitude), "%s", custom_lat.getValue());
   snprintf(cfg.longitude, sizeof(cfg.longitude), "%s", custom_long.getValue());
   snprintf(cfg.gmt_offset_sec, sizeof(cfg.gmt_offset_sec), "%s", custom_gmt_offset.getValue());
+  snprintf(cfg.ota_manifest_url, sizeof(cfg.ota_manifest_url), "%s", custom_ota_url.getValue());
 
   // Проверка введённых значений: невалидный конфиг не сохраняем,
   // иначе станция будет молча работать с неверными координатами/портом/смещением GMT

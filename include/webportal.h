@@ -31,6 +31,7 @@ private:
   WiFiManagerParameter custom_lat;
   WiFiManagerParameter custom_long;
   WiFiManagerParameter custom_gmt_offset;
+  WiFiManagerParameter custom_ota_url;
 };
 
 #endif // _WEBPORTAL_H_

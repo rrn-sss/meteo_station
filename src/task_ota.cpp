@@ -1,6 +1,7 @@
 #include "task_ota.h"
 #include "certs.h"
 #include "common.h"
+#include "nvscfg.h"
 #include "stack_monitor.h"
 #include "version.h"
 #include <Preferences.h>
@@ -18,9 +19,6 @@ static const char *TAG = "OTA";
 #define NVS_OTA_PENDING_KEY "fw_pending"
 // Ключ с «текущей» версией из прошивок <= 1.1.7: больше не используется
 #define NVS_OTA_LEGACY_VERSION_KEY "fw_version"
-
-// URL манифеста прошивки
-#define OTA_MANIFEST_URL "https://tag78.ru/ota/meteo_station/manifest.json"
 
 // Интервал проверки обновлений (1 час)
 #define OTA_CHECK_INTERVAL_MS (60UL * 60UL * 1000UL)
@@ -97,7 +95,22 @@ void task_ota_exec(void *pvParameters)
   }
 
   ESP_LOGI(TAG, "WiFi connected. Firmware version: %s", APP_VERSION);
-  ESP_LOGI(TAG, "Manifest URL: %s", OTA_MANIFEST_URL);
+
+  // URL манифеста OTA читаем из конфигурации (NVS/веб-портал), а не из #define.
+  PrjCfgData cfg;
+  NvsCfg::load(cfg);
+
+  if (cfg.ota_manifest_url[0] == '\0')
+  {
+    // OTA выключен: никаких сетевых обращений, esp32FOTA не создаём.
+    ESP_LOGW(TAG, "OTA disabled: manifest URL not configured (empty)");
+    while (1)
+    {
+      vTaskDelay(pdMS_TO_TICKS(OTA_CHECK_INTERVAL_MS));
+    }
+  }
+
+  ESP_LOGI(TAG, "Manifest URL: %s", cfg.ota_manifest_url);
 
   // Маркер в NVS нужен только для диагностики незавершённого обновления:
   // он не участвует в сравнении версий, поэтому не может «подменить» текущую прошивку.
@@ -124,7 +137,7 @@ void task_ota_exec(void *pvParameters)
   CryptoMemAsset root_ca("ISRG Root X1", CERT_ISRG_ROOT_X1, strlen(CERT_ISRG_ROOT_X1));
   fota.setRootCA(&root_ca);
   // Указать URL манифеста через API библиотеки
-  fota.setManifestURL(OTA_MANIFEST_URL);
+  fota.setManifestURL(cfg.ota_manifest_url);
 
   StackMonitor_t stackMon;
   stack_monitor_init(&stackMon, TAG);

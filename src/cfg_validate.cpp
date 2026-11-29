@@ -78,6 +78,21 @@ bool gmtOffsetOk(const PrjCfgData &cfg)
   return CfgValidate::parseLong(cfg.gmt_offset_sec, kGmtOffsetMin, kGmtOffsetMax, value);
 }
 
+/// @brief URL манифеста OTA: пусто (или только пробелы) — легальное «OTA выключен»;
+///        непустое — обязано начинаться с http:// или https:// и не содержать пробелов.
+bool otaUrlOk(const PrjCfgData &cfg)
+{
+  if (isBlankString(cfg.ota_manifest_url))
+    return true; // пусто = OTA выключен, валидно
+  if (strncmp(cfg.ota_manifest_url, "http://", 7) != 0 &&
+      strncmp(cfg.ota_manifest_url, "https://", 8) != 0)
+    return false;
+  for (const char *p = cfg.ota_manifest_url; *p; ++p)
+    if (isSpaceChar(*p))
+      return false;
+  return true;
+}
+
 /// @brief Скопировать строковое поле с гарантированной null-терминацией
 template <size_t N>
 void copyField(char (&dst)[N], const char (&src)[N])
@@ -169,6 +184,8 @@ CfgValidate::Error CfgValidate::check(const PrjCfgData &cfg)
     return Error("longitude", "должна быть числом в диапазоне -180..180");
   if (!gmtOffsetOk(cfg))
     return Error("gmt_offset_sec", "должен быть целым числом в диапазоне -43200..50400");
+  if (!otaUrlOk(cfg))
+    return Error("ota_manifest_url", "должен быть пустым или URL http(s):// без пробелов");
 
   return Error();
 }
@@ -213,6 +230,14 @@ int CfgValidate::applyDefaults(PrjCfgData &cfg)
   {
     ESP_LOGW(TAG, "Invalid gmt_offset_sec '%s' -> default '%s'", cfg.gmt_offset_sec, defaults.gmt_offset_sec);
     copyField(cfg.gmt_offset_sec, defaults.gmt_offset_sec);
+    ++fixed;
+  }
+  // Пустое значение НЕ трогаем (легальное «OTA выключен»); невалидное непустое →
+  // откат в дефолт-URL.
+  if (!otaUrlOk(cfg))
+  {
+    ESP_LOGW(TAG, "Invalid ota_manifest_url '%s' -> default '%s'", cfg.ota_manifest_url, defaults.ota_manifest_url);
+    copyField(cfg.ota_manifest_url, defaults.ota_manifest_url);
     ++fixed;
   }
 

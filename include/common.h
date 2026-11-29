@@ -176,6 +176,7 @@ struct PrjCfgData
   char latitude[16] = {"55.7522"};     // широта для open-meteo
   char longitude[16] = {"37.6155"};    // долгота для open-meteo
   char gmt_offset_sec[8] = {"10800"};  // смещение часового пояса в секундах (Москва +3 часа = 10800 секунд, может быть отрицательным)
+  char ota_manifest_url[96] = {"https://tag78.ru/ota/meteo_station/manifest.json"}; // URL манифеста OTA; пусто = OTA выключен
 };
 
 /// @brief структура данных внутреннего датчика метеостанции

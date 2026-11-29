@@ -28,6 +28,7 @@ static constexpr const char *kKeyBotChatId = "bot_chat_id";
 static constexpr const char *kKeyLatitude = "latitude";
 static constexpr const char *kKeyLongitude = "longitude";
 static constexpr const char *kKeyGmtOffset = "gmt_offset";
+static constexpr const char *kKeyOtaManifestUrl = "ota_manifest";
 
 namespace
 {
@@ -90,6 +91,18 @@ bool NvsCfg::load(PrjCfgData &cfg)
   readStr(kKeyLongitude, cfg.longitude, sizeof(cfg.longitude));
   readStr(kKeyGmtOffset, cfg.gmt_offset_sec, sizeof(cfg.gmt_offset_sec));
 
+  // ota_manifest_url: семантика отличается от остальных полей.
+  // Ключ ОТСУТСТВУЕТ → оставляем дефолт-URL (OTA работает, в т.ч. для старых NVS).
+  // Ключ ЕСТЬ, но пустой → поле пустое (OTA выключен, дефолт НЕ восстанавливается).
+  // Поэтому НЕ используем общую readStr (она игнорирует пустые значения).
+  if (prefs.isKey(kKeyOtaManifestUrl))
+  {
+    const String v = prefs.getString(kKeyOtaManifestUrl, "");
+    strncpy(cfg.ota_manifest_url, v.c_str(), sizeof(cfg.ota_manifest_url) - 1);
+    cfg.ota_manifest_url[sizeof(cfg.ota_manifest_url) - 1] = '\0';
+  }
+  // ключа нет — cfg уже содержит дефолт-URL
+
   // Невалидные значения не должны попадать в работу: подменяем дефолтами
   const int fixed = CfgValidate::applyDefaults(cfg);
   if (fixed > 0)
@@ -134,6 +147,7 @@ bool NvsCfg::save(const PrjCfgData &cfg)
   ok &= put_string_checked(prefs, kKeyLatitude, cfg.latitude);
   ok &= put_string_checked(prefs, kKeyLongitude, cfg.longitude);
   ok &= put_string_checked(prefs, kKeyGmtOffset, cfg.gmt_offset_sec);
+  ok &= put_string_checked(prefs, kKeyOtaManifestUrl, cfg.ota_manifest_url);
 
   prefs.end();
 
@@ -218,6 +232,10 @@ bool NvsCfg::migrate(bool delete_old_file)
   snprintf(cfg.latitude, sizeof(cfg.latitude), "%s", json["latitude"] | "");
   snprintf(cfg.longitude, sizeof(cfg.longitude), "%s", json["longitude"] | "");
   snprintf(cfg.gmt_offset_sec, sizeof(cfg.gmt_offset_sec), "%s", json["gmt_offset_sec"] | "");
+  // ota_manifest_url пишем ТОЛЬКО если ключ реально есть в JSON. Иначе оставляем
+  // дефолт-URL из cfg{} — старый config.json его не содержал, и обнулять нельзя.
+  if (json["ota_manifest_url"].is<const char *>())
+    snprintf(cfg.ota_manifest_url, sizeof(cfg.ota_manifest_url), "%s", json["ota_manifest_url"].as<const char *>());
 
   // Пустые/некорректные поля в старом config.json не должны ломать миграцию
   CfgValidate::applyDefaults(cfg);

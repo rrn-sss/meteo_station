@@ -85,6 +85,7 @@ ESP32-S3 Weather Station with TFT Display
 | Latitude | Широта для Open-Meteo | 55.7522 |
 | Longitude | Долгота для Open-Meteo | 37.6155 |
 | GMT Offset | Смещение часового пояса (сек) | 10800 |
+| OTA manifest URL | URL манифеста OTA; пусто — проверка обновлений выключена | https://tag78.ru/ota/meteo_station/manifest.json |
 
 ### Вывод MQTT топиков
 
