@@ -108,9 +108,13 @@ static bool ota_manifest_reachable(const char *url)
   if (url == nullptr || url[0] == '\0')
     return false;
 
-  HTTPClient http;
+  // ВАЖНО: клиент обязан жить дольше HTTPClient: HTTPClient хранит на него
+  // указатель (_client) и в ~HTTPClient() вызывает _client->stop(). Локалы
+  // разрушаются в обратном порядке объявления, поэтому клиенты объявляем
+  // ДО http (та же идиома, что в http_helpers.cpp).
   WiFiClientSecure secureClient;
   WiFiClient plainClient;
+  HTTPClient http;
   bool begun = false;
 
   if (strncmp(url, "https://", 8) == 0)
