@@ -198,6 +198,14 @@ public:
    */
   bool draw_update_processing_widget();
 
+  /**
+   * @brief Рисование виджета о невозможности OTA-обновления
+   * Отрисовывает фон как у остальных виджетов и две центрированные строки
+   * "Cannot update firmware." / "Check OTA settings."
+   * @return true при успехе, false при ошибке
+   */
+  bool draw_update_failed_widget();
+
 #if 0
   /**
    * @brief Рисование всех виджетов на экране (в тестовых целях с тестовыми данными)

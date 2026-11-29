@@ -242,7 +242,7 @@ WebConfig::WebConfig(WiFiManager &wm_ref)
       custom_lat("latitude", "Latitude for Open-Meteo (e.g. \"47.2329\")"),
       custom_long("longitude", "Longitude for Open-Meteo (e.g. \"39.7075\")"),
       custom_gmt_offset("gmt_offset_sec", "GMT offset seconds (e.g. \"10800\")"),
-      custom_ota_url("ota_url", "OTA manifest URL (empty = disabled)", "", 96)
+      custom_ota_url("ota_url", "OTA manifest URL (empty = disabled, invalid = disabled)", "", 96)
 {
   wm.addParameter(&custom_mqtt_server);
   wm.addParameter(&custom_mqtt_port);

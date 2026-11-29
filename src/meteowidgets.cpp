@@ -1420,6 +1420,47 @@ bool MeteoWidgets::draw_update_processing_widget()
   return true;
 }
 
+bool MeteoWidgets::draw_update_failed_widget()
+{
+  // Fill entire screen with background color first
+  tft.fillScreen(WIDGET_BG_COLOR);
+
+  // Экран залит целиком — иконка батареи физически удалена с дисплея,
+  // сбрасываем кэш (см. reset_battery_cache).
+  reset_battery_cache();
+
+  // Draw a rounded orange framed rectangle centered on screen
+  const uint16_t margin = 20;
+  const uint16_t w = SCREEN_WIDTH - margin * 2;
+  const uint16_t h = 80;
+  const uint16_t x = margin;
+  const uint16_t y = (SCREEN_HEIGHT - h) / 2;
+  const uint16_t radius_outer = 12;
+  const uint16_t radius_inner = 10;
+
+  // Outer rounded border
+  tft.drawRoundRect(x, y, w, h, radius_outer, TFT_ORANGE);
+  // Inner rounded border to make the frame visually thicker
+  if (w > 6 && h > 6)
+  {
+    tft.drawRoundRect(x + 2, y + 2, w - 4, h - 4, radius_inner, TFT_ORANGE);
+  }
+
+  // Draw text using built-in larger font
+  tft.setFont(&fonts::Font4);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, WIDGET_BG_COLOR);
+
+  // Draw two centered lines
+  tft.drawString("Cannot update firmware.", SCREEN_WIDTH / 2, y + h / 2 - 12);
+  tft.drawString("Check OTA settings.", SCREEN_WIDTH / 2, y + h / 2 + 12);
+
+  // Reset to default font
+  tft.setFont(NULL);
+
+  return true;
+}
+
 #if 0
 bool MeteoWidgets::test_draw_widgets()
 {

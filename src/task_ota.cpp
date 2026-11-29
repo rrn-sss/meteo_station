@@ -1,11 +1,15 @@
 #include "task_ota.h"
 #include "certs.h"
+#include "cfg_validate.h"
 #include "common.h"
 #include "nvscfg.h"
 #include "stack_monitor.h"
 #include "version.h"
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <esp32FOTA.hpp>
 #include <esp_log.h>
 #include <cstring>
@@ -84,6 +88,73 @@ static void nvs_remove_legacy_version()
   prefs.end();
 }
 
+/**
+ * @brief Проверка достижимости и структурной валидности манифеста OTA.
+ *
+ * esp32FOTA::execHTTPcheck() не различает «манифест недоступен» и «новой
+ * версии нет» (оба случая дают false), поэтому для решения о показе сообщения
+ * на TFT нужна отдельная лёгкая проверка. Функция:
+ *   - выбирает транспорт по схеме URL: https:// → WiFiClientSecure с
+ *     CERT_ISRG_ROOT_X1; http:// → WiFiClient; иначе — недоступно;
+ *   - делает GET и принимает успех только при коде 200 или 301 (как библиотека);
+ *   - считает манифест доступным, только если тело успешно парсится ArduinoJson.
+ * Версии НЕ сравнивает и обновление НЕ запускает — это остаётся за esp32FOTA.
+ *
+ * @param url URL манифеста (тот же, что и у esp32FOTA)
+ * @return true — манифест достижим и структурно валиден
+ */
+static bool ota_manifest_reachable(const char *url)
+{
+  if (url == nullptr || url[0] == '\0')
+    return false;
+
+  HTTPClient http;
+  WiFiClientSecure secureClient;
+  WiFiClient plainClient;
+  bool begun = false;
+
+  if (strncmp(url, "https://", 8) == 0)
+  {
+    secureClient.setCACert(CERT_ISRG_ROOT_X1);
+    begun = http.begin(secureClient, url);
+  }
+  else if (strncmp(url, "http://", 7) == 0)
+  {
+    begun = http.begin(plainClient, url);
+  }
+  else
+  {
+    ESP_LOGW(TAG, "Manifest probe: unsupported URL scheme in '%s'", url);
+    return false;
+  }
+
+  if (!begun)
+  {
+    ESP_LOGW(TAG, "Manifest probe: HTTPClient::begin failed for '%s'", url);
+    return false;
+  }
+
+  const int code = http.GET();
+  ESP_LOGI(TAG, "Manifest probe HTTP code: %d", code);
+
+  bool ok = false;
+  if (code == 200 || code == 301)
+  {
+    JsonDocument doc;
+    const DeserializationError err = deserializeJson(doc, http.getStream());
+    ok = (err == DeserializationError::Ok);
+    if (!ok)
+      ESP_LOGW(TAG, "Manifest probe: JSON parse error: %s", err.c_str());
+  }
+  else
+  {
+    ESP_LOGW(TAG, "Manifest probe: unexpected HTTP code %d", code);
+  }
+
+  http.end();
+  return ok;
+}
+
 void task_ota_exec(void *pvParameters)
 {
   ESP_LOGI(TAG, "OTA task started, waiting for WiFi...");
@@ -100,10 +171,36 @@ void task_ota_exec(void *pvParameters)
   PrjCfgData cfg;
   NvsCfg::load(cfg);
 
-  if (cfg.ota_manifest_url[0] == '\0')
+  // Пустое или состоящее только из пробелов значение = «OTA выключен тихо».
+  bool urlBlank = true;
+  for (const char *p = cfg.ota_manifest_url; *p != '\0'; ++p)
   {
-    // OTA выключен: никаких сетевых обращений, esp32FOTA не создаём.
+    if (*p != 0x20 && *p != 0x09 && *p != 0x0D && *p != 0x0A)
+    {
+      urlBlank = false;
+      break;
+    }
+  }
+
+  if (urlBlank)
+  {
+    // OTA выключен тихо: никаких сетевых обращений, esp32FOTA не создаём,
+    // бит сообщения НЕ ставим.
     ESP_LOGW(TAG, "OTA disabled: manifest URL not configured (empty)");
+    while (1)
+    {
+      vTaskDelay(pdMS_TO_TICKS(OTA_CHECK_INTERVAL_MS));
+    }
+  }
+
+  if (!CfgValidate::isOtaUrlValid(cfg.ota_manifest_url))
+  {
+    // Невалидный непустой URL — OTA выключен. Значение уже сохранено как есть
+    // (P1). Сетевых обращений нет, esp32FOTA не создаём; один раз ставим бит,
+    // чтобы TFT показал сообщение о невозможности обновления.
+    ESP_LOGW(TAG, "OTA disabled: manifest URL invalid: '%s'", cfg.ota_manifest_url);
+    if (xEventGroup)
+      xEventGroupSetBits(xEventGroup, BIT_OTA_IMPOSSIBLE_BIT);
     while (1)
     {
       vTaskDelay(pdMS_TO_TICKS(OTA_CHECK_INTERVAL_MS));
@@ -144,6 +241,10 @@ void task_ota_exec(void *pvParameters)
 
   // Начальная задержка, чтобы система успела инициализироваться
   vTaskDelay(pdMS_TO_TICKS(OTA_INITIAL_DELAY_MS));
+
+  // Флаг «первая проверка после boot»: probe доступности манифеста и сообщение
+  // о невозможности обновления выполняются не более одного раза за загрузку.
+  bool firstCheck = true;
 
   while (1)
   {
@@ -195,12 +296,24 @@ void task_ota_exec(void *pvParameters)
       else
       {
         ESP_LOGI(TAG, "No new firmware available. Current version is %s", APP_VERSION);
+
+        // На первой после boot итерации: если манифест недоступен/битый —
+        // один раз просим TFT показать сообщение о невозможности обновления.
+        // Если манифест корректен (просто нет новой версии) — бит НЕ ставим.
+        if (firstCheck && !ota_manifest_reachable(cfg.ota_manifest_url))
+        {
+          if (xEventGroup)
+            xEventGroupSetBits(xEventGroup, BIT_OTA_IMPOSSIBLE_BIT);
+        }
       }
     }
     else
     {
       ESP_LOGW(TAG, "WiFi not connected, skipping OTA check");
     }
+
+    // Probe доступности манифеста выполняется только на первой итерации.
+    firstCheck = false;
 
     stack_monitor_sample(&stackMon, PROTASK_OTA_STACK_SIZE);
 

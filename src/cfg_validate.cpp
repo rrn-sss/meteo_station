@@ -78,19 +78,12 @@ bool gmtOffsetOk(const PrjCfgData &cfg)
   return CfgValidate::parseLong(cfg.gmt_offset_sec, kGmtOffsetMin, kGmtOffsetMax, value);
 }
 
-/// @brief URL манифеста OTA: пусто (или только пробелы) — легальное «OTA выключен»;
-///        непустое — обязано начинаться с http:// или https:// и не содержать пробелов.
+/// @brief URL манифеста OTA: тонкая обёртка над CfgValidate::isOtaUrlValid
+///        (пусто/пробелы — легальное «OTA выключен»; непустое — обязано
+///        начинаться с http:// или https:// и не содержать пробелов).
 bool otaUrlOk(const PrjCfgData &cfg)
 {
-  if (isBlankString(cfg.ota_manifest_url))
-    return true; // пусто = OTA выключен, валидно
-  if (strncmp(cfg.ota_manifest_url, "http://", 7) != 0 &&
-      strncmp(cfg.ota_manifest_url, "https://", 8) != 0)
-    return false;
-  for (const char *p = cfg.ota_manifest_url; *p; ++p)
-    if (isSpaceChar(*p))
-      return false;
-  return true;
+  return CfgValidate::isOtaUrlValid(cfg.ota_manifest_url);
 }
 
 /// @brief Скопировать строковое поле с гарантированной null-терминацией
@@ -170,6 +163,19 @@ bool CfgValidate::parseDouble(const char *value, double min_value, double max_va
 }
 
 // ---------------------------------------------------------------------------
+bool CfgValidate::isOtaUrlValid(const char *url)
+{
+  if (url == nullptr || isBlankString(url))
+    return true; // пусто/пробелы = OTA выключен, валидно
+  if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
+    return false;
+  for (const char *p = url; *p; ++p)
+    if (isSpaceChar(*p))
+      return false;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 CfgValidate::Error CfgValidate::check(const PrjCfgData &cfg)
 {
   if (!serverOk(cfg))
@@ -184,8 +190,6 @@ CfgValidate::Error CfgValidate::check(const PrjCfgData &cfg)
     return Error("longitude", "должна быть числом в диапазоне -180..180");
   if (!gmtOffsetOk(cfg))
     return Error("gmt_offset_sec", "должен быть целым числом в диапазоне -43200..50400");
-  if (!otaUrlOk(cfg))
-    return Error("ota_manifest_url", "должен быть пустым или URL http(s):// без пробелов");
 
   return Error();
 }
@@ -232,13 +236,12 @@ int CfgValidate::applyDefaults(PrjCfgData &cfg)
     copyField(cfg.gmt_offset_sec, defaults.gmt_offset_sec);
     ++fixed;
   }
-  // Пустое значение НЕ трогаем (легальное «OTA выключен»); невалидное непустое →
-  // откат в дефолт-URL.
+  // Пустое значение НЕ трогаем (легальное «OTA выключен»). Невалидное непустое
+  // значение тоже НЕ подменяем и НЕ считаем «исправленным»: оно сохраняется как
+  // есть и трактуется как «OTA выключен» — только предупреждаем в логе.
   if (!otaUrlOk(cfg))
   {
-    ESP_LOGW(TAG, "Invalid ota_manifest_url '%s' -> default '%s'", cfg.ota_manifest_url, defaults.ota_manifest_url);
-    copyField(cfg.ota_manifest_url, defaults.ota_manifest_url);
-    ++fixed;
+    ESP_LOGW(TAG, "Invalid ota_manifest_url '%s' — OTA will be disabled", cfg.ota_manifest_url);
   }
 
   return fixed;

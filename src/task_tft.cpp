@@ -22,6 +22,9 @@
       xSemaphoreGive(xLittleFSMutex); \
   } while (0)
 
+// Длительность показа виджета «Cannot update firmware. / Check OTA settings.»
+#define OTA_FAILED_WIDGET_SHOW_MS 10000
+
 LGFX tft; // Создать экземпляр LovyanGFX (драйвер дисплея)
 
 void task_tft_exec(void *pvParameters)
@@ -72,6 +75,11 @@ void task_tft_exec(void *pvParameters)
   // Устанавливается при снятии BIT_OTA_UPDATE_BIT: экран обновления залил
   // дисплей целиком, поэтому нужно полностью восстановить все виджеты
   bool forceFullRedraw = false;
+  // Виджет «невозможно обновить прошивку» (BIT_OTA_IMPOSSIBLE_BIT): рисуется
+  // один раз, держится OTA_FAILED_WIDGET_SHOW_MS, затем бит снимает сам TFT-таск
+  // и запускает полное восстановление обычного экрана.
+  bool f_ota_failed_widget_is_drawn = false;
+  TickType_t ota_failed_shown_tick = 0;
   // Хранение наименования населённого пункта; пока пустая строка
   String cityName = String("");
   // Placeholder external sensor battery level (0..100). Update from NRF handler when available.
@@ -110,6 +118,29 @@ void task_tft_exec(void *pvParameters)
       f_ota_widget_is_drawn = false;
       forceFullRedraw = true;
       f_first = true; // форсирует перерисовку часов и даты в этой же итерации
+    }
+
+    // Виджет «Cannot update firmware. / Check OTA settings.» (BIT_OTA_IMPOSSIBLE_BIT).
+    // Приоритет у BIT_OTA_UPDATE_BIT: если стоят оба бита, выше сработал continue.
+    if ((evt_bits_now & BIT_OTA_IMPOSSIBLE_BIT) != 0)
+    {
+      if (!f_ota_failed_widget_is_drawn)
+      {
+        meteo_widgets->draw_update_failed_widget();
+        ota_failed_shown_tick = xTaskGetTickCount();
+        f_ota_failed_widget_is_drawn = true;
+      }
+      else if ((xTaskGetTickCount() - ota_failed_shown_tick) >= pdMS_TO_TICKS(OTA_FAILED_WIDGET_SHOW_MS))
+      {
+        // Показали N секунд — снимаем бит и полностью восстанавливаем экран
+        xEventGroupClearBits(xEventGroup, BIT_OTA_IMPOSSIBLE_BIT);
+        f_ota_failed_widget_is_drawn = false;
+        forceFullRedraw = true;
+        f_first = true;
+      }
+      // Пока бит установлен — не рисуем обычные виджеты поверх залитого экрана
+      vTaskDelayUntil(&xLastWakeTime, 1000 / portTICK_PERIOD_MS);
+      continue;
     }
 
     // Получение текущего времени и обновление виджетов часов/ даты на TFT

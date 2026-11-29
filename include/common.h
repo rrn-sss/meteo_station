@@ -203,5 +203,9 @@ typedef struct __attribute__((packed))
 #define BIT_NARODMON_UP BIT7   // Данные для NarodMon отправлены успешно
 // Бит уведомления о процессе OTA-обновления (если установлен — показывать экран "обновление")
 #define BIT_OTA_UPDATE_BIT BIT9
+// Установлен — показать на TFT сообщение о невозможности OTA-обновления
+// (манифест недоступен/URL невалиден). Ставит task_ota один раз за boot;
+// снимает task_tft после показа.
+#define BIT_OTA_IMPOSSIBLE_BIT BIT10
 
 #endif // _COMMON_H_
