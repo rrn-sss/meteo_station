@@ -115,7 +115,9 @@ bool MqttSender::publish(const char *topic, const String &payload)
     return false;
   }
 
-  if (mqttClient.publish(topic, payload.c_str()))
+  // retained=true: брокер хранит последнее значение топика, чтобы новый
+  // подписчик сразу получал актуальные показания после реконнекта.
+  if (mqttClient.publish(topic, payload.c_str(), true))
   {
     xEventGroupSetBits(xEventGroup, BIT_MQTT_STATE_UP);
     return true;
