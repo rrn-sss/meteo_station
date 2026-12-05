@@ -46,6 +46,11 @@ void task_networking_exec(void *pvParameters)
   PrjCfgData cfg;
   webConfig->get_config(cfg);
 
+  // Индикатор связи считается зелёным с момента старта: красный появляется
+  // только после первой подтверждённой неудачи передачи (NarodMon или MQTT).
+  xEventGroupSetBits(xEventGroup, BIT_NARODMON_UP | BIT_MQTT_STATE_UP);
+  ESP_LOGI("NETWORKING", "Build marker: INDICATOR_V2 keepalive60 (assume OK until first failure)");
+
   // реализовать вычитывание конфигурации и установку координат в OpenMeteo
   if (1) // для освобождения стека
   {
@@ -117,15 +122,6 @@ void task_networking_exec(void *pvParameters)
     }
     else
       xEventGroupSetBits(xEventGroup, BIT_WIFI_STATE_UP);
-
-    // Индикатор NarodMon показывает только подтверждённые отправки: если
-    // последняя успешная отправка слишком старая — гасим его
-    if (g_lastNarodmonSuccessTick != 0 &&
-        (xTaskGetTickCount() - g_lastNarodmonSuccessTick) >= pdMS_TO_TICKS(NARODMON_STALE_MS))
-    {
-      xEventGroupClearBits(xEventGroup, BIT_NARODMON_UP);
-      g_lastNarodmonSuccessTick = 0;
-    }
 
     // MQTT: ensure connection and process any queued sensor data forwarded to networking
     if (WiFi.status() == WL_CONNECTED)
@@ -228,13 +224,11 @@ void task_networking_exec(void *pvParameters)
         {
           ESP_LOGI("NETWORKING", "No recent OUT data (%.0fs ago), skipping NarodMon send",
                    (double)delta_ms / 1000.0);
-          xEventGroupClearBits(xEventGroup, BIT_NARODMON_UP);
         }
       }
       else
       {
         ESP_LOGI("NETWORKING", "No OUT data cached, skipping NarodMon send");
-        xEventGroupClearBits(xEventGroup, BIT_NARODMON_UP);
       }
     }
 

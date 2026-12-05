@@ -56,6 +56,10 @@ bool MqttSender::connect(const PrjCfgData &cfg)
   }
 
   mqttClient.setServer(cfg.mqtt_server, static_cast<uint16_t>(port));
+  // Брокер рвёт сессию после 1.5×keepalive; 15 с по умолчанию мало, потому что та же
+  // задача networking блокируется в последовательных HTTPS-запросах до ~20 с
+  // (Open-Meteo + geomag + NarodMon). Ставим 60 с.
+  mqttClient.setKeepAlive(60);
   mqttClient.setCallback(mqtt_callback);
 
   String clientId = String("meteo_pub_") + String((uint32_t)esp_random(), HEX);
@@ -77,6 +81,8 @@ void MqttSender::loop(const PrjCfgData &cfg)
   // If not connected, try to connect (non-blocking with interval)
   if (!mqttClient.connected())
   {
+    // Обрыв/отсутствие соединения — индикатор передачи красный
+    xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
     uint32_t nowMs = millis();
     // Handle millis() overflow
     uint32_t elapsed = (nowMs >= lastConnectAttemptMs) ? (nowMs - lastConnectAttemptMs) : (UINT32_MAX - lastConnectAttemptMs + nowMs + 1);
@@ -104,8 +110,20 @@ bool MqttSender::connected()
 bool MqttSender::publish(const char *topic, const String &payload)
 {
   if (!mqttClient.connected())
+  {
+    xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
     return false;
-  return mqttClient.publish(topic, payload.c_str());
+  }
+
+  if (mqttClient.publish(topic, payload.c_str()))
+  {
+    xEventGroupSetBits(xEventGroup, BIT_MQTT_STATE_UP);
+    return true;
+  }
+
+  // Публикация не удалась — это подтверждённая неудача передачи
+  xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
+  return false;
 }
 
 void MqttSender::processing(const PrjCfgData &cfg, QueDataItem_t &qitem)
