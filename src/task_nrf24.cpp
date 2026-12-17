@@ -122,11 +122,11 @@ void task_nrf24_exec(void *pvParameters)
 
   // Configure radio for simple reception
   // Set channel, data rate, power level and address (pipe)
-  radio.setChannel(104);                  // channel 104
+  radio.setChannel(103);                  // channel 103
   radio.setDataRate(RF24_250KBPS);        // 250kbps
   radio.setPALevel(RF24_PA_HIGH);         // high power
   radio.setAutoAck(true);                 // enable auto acknowledgment
-  uint64_t pipeAddress = 0xA337D135B2ULL; // expected pipe address
+  uint64_t pipeAddress = 0xA337D135B1ULL; // expected pipe address
   radio.openReadingPipe(0, pipeAddress);
   radio.startListening();
 
