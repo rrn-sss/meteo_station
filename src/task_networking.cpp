@@ -43,6 +43,9 @@ void task_networking_exec(void *pvParameters)
     webConfig->process_autoconnect_or_config(false); // false = обычный режим, true = принудительный портал
   }
 
+  ESP_LOGI(TAG, "WiFi connected  IP : %s", WiFi.localIP().toString().c_str());
+  ESP_LOGI(TAG, "WiFi MAC        : %s", WiFi.macAddress().c_str());
+
   PrjCfgData cfg;
   webConfig->get_config(cfg);
 
