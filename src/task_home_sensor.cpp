@@ -2,14 +2,39 @@
 #include "stack_monitor.h"
 #include "tasks_common.h"
 #include <Adafruit_BME280.h>
+#include <Adafruit_SHT31.h>
 #include <cmath>
 #include <esp_log.h>
 
-Adafruit_BME280 bme; // датчик BME280 (температура, давление, влажность, I2C)
+Adafruit_BME280 bme;   // основной датчик BME280 (температура, давление, влажность, I2C)
+Adafruit_SHT31 sht31;  // резервный датчик SHT3x (температура, влажность, I2C)
 
 namespace
 {
-// Правдоподобные диапазоны измерений BME280: всё, что вне них (а также NaN/Inf
+const char *TAG = "HOME_SENSOR";
+
+// Активный датчик домашней метеостанции. Приоритет — BME280.
+enum class SensorType : uint8_t
+{
+  None,
+  BME280,
+  SHT3x
+};
+
+const char *sensor_name(SensorType type)
+{
+  switch (type)
+  {
+  case SensorType::BME280:
+    return "BME280";
+  case SensorType::SHT3x:
+    return "SHT3x";
+  default:
+    return "none";
+  }
+}
+
+// Правдоподобные диапазоны измерений: всё, что вне них (а также NaN/Inf
 // при ошибке I2C), считается сбоем чтения и не попадает в усреднение.
 constexpr float kTempMinC = -90.0f;
 constexpr float kTempMaxC = 90.0f;
@@ -21,29 +46,51 @@ constexpr float kHumMaxPct = 101.0f;
 // Сколько сбоев подряд терпим до переинициализации датчика
 constexpr unsigned kBadSampleLimit = 5;
 
+bool is_valid_th(float t, float h)
+{
+  return std::isfinite(t) && std::isfinite(h) &&
+         t >= kTempMinC && t <= kTempMaxC &&
+         h >= kHumMinPct && h <= kHumMaxPct;
+}
+
 bool is_valid_sample(float t, float p, float h)
 {
-  return std::isfinite(t) && std::isfinite(p) && std::isfinite(h) &&
-         t >= kTempMinC && t <= kTempMaxC &&
-         p >= kPressMinHpa && p <= kPressMaxHpa &&
-         h >= kHumMinPct && h <= kHumMaxPct;
+  return is_valid_th(t, h) &&
+         std::isfinite(p) &&
+         p >= kPressMinHpa && p <= kPressMaxHpa;
+}
+
+// Инициализация датчика в порядке приоритета: BME280 (0x76, 0x77),
+// затем при его отсутствии — SHT3x (0x44, 0x45).
+SensorType init_sensor()
+{
+  if (bme.begin(0x76) || bme.begin(0x77))
+  {
+    ESP_LOGI(TAG, "BME280 initialized");
+    return SensorType::BME280;
+  }
+  if (sht31.begin(0x44))
+  {
+    ESP_LOGI(TAG, "SHT3x initialized at 0x44");
+    return SensorType::SHT3x;
+  }
+  if (sht31.begin(0x45))
+  {
+    ESP_LOGI(TAG, "SHT3x initialized at 0x45");
+    return SensorType::SHT3x;
+  }
+  return SensorType::None;
 }
 } // namespace
 
 void task_home_sensor_exec(void *pvParameters)
 {
   (void)pvParameters;
-  const char *TAG = "HOME_SENSOR";
 
-  // Попытаться инициализировать BME280 (обычно адрес 0x76 или 0x77)
-  bool found = false;
-  if (bme.begin(0x76))
-    found = true;
-  else if (bme.begin(0x77))
-    found = true;
-
-  if (!found)
-    ESP_LOGW(TAG, "BME280 not found at 0x76/0x77; will retry periodically");
+  // Попытаться инициализировать датчик: сначала BME280, затем SHT3x
+  SensorType active_sensor = init_sensor();
+  if (active_sensor == SensorType::None)
+    ESP_LOGW(TAG, "No BME280/SHT3x found; will retry periodically");
 
   TickType_t xLastWakeTime = xTaskGetTickCount();
   StackMonitor_t stackMon;
@@ -85,18 +132,17 @@ void task_home_sensor_exec(void *pvParameters)
     // Sample stack high-water mark and handle logging via helper
     stack_monitor_sample(&stackMon, PROTASK_HOME_SENSOR_STACK_SIZE);
 
-    if (!found)
+    if (active_sensor == SensorType::None)
     {
-      // попытка повторной инициализации
-      if (bme.begin(0x76) || bme.begin(0x77))
+      // попытка повторной инициализации (BME280 → SHT3x)
+      active_sensor = init_sensor();
+      if (active_sensor != SensorType::None)
       {
-        found = true;
         bad_samples = 0;
         reset_averages();
         // Сбросить просроченное расписание: иначе vTaskDelayUntil() после
         // длительного отсутствия датчика отработает серию «догоняющих» замеров
         xLastWakeTime = xTaskGetTickCount();
-        ESP_LOGI(TAG, "BME280 initialized");
       }
       else
       {
@@ -105,23 +151,43 @@ void task_home_sensor_exec(void *pvParameters)
       }
     }
 
-    // Считывание с BME280 (текущее измерение)
-    const float cur_t = bme.readTemperature();       // C
-    const float cur_p = bme.readPressure() / 100.0F; // hPa
-    const float cur_h_raw = bme.readHumidity();      // %
+    // Считывание с активного датчика (текущее измерение)
+    float cur_t;
+    float cur_p;
+    float cur_h_raw;
+    if (active_sensor == SensorType::BME280)
+    {
+      cur_t = bme.readTemperature();       // C
+      cur_p = bme.readPressure() / 100.0F; // hPa
+      cur_h_raw = bme.readHumidity();      // %
+    }
+    else
+    {
+      cur_t = sht31.readTemperature();  // C
+      cur_h_raw = sht31.readHumidity(); // %
+      cur_p = 0.0f;                     // SHT3x не измеряет давление
+    }
 
     // Сбой чтения (NaN/Inf или значение вне диапазона) не должен попадать
     // в буферы: иначе он навсегда отравит скользящее среднее и уйдёт в MQTT
-    if (!is_valid_sample(cur_t, cur_p, cur_h_raw))
+    const bool valid = (active_sensor == SensorType::BME280)
+                           ? is_valid_sample(cur_t, cur_p, cur_h_raw)
+                           : is_valid_th(cur_t, cur_h_raw);
+    if (!valid)
     {
       ++bad_samples;
-      ESP_LOGW(TAG, "Invalid BME280 sample #%u (T=%.2f P=%.2f H=%.2f), skipped",
-               bad_samples, cur_t, cur_p, cur_h_raw);
+      if (active_sensor == SensorType::BME280)
+        ESP_LOGW(TAG, "Invalid BME280 sample #%u (T=%.2f P=%.2f H=%.2f), skipped",
+                 bad_samples, cur_t, cur_p, cur_h_raw);
+      else
+        ESP_LOGW(TAG, "Invalid SHT3x sample #%u (T=%.2f H=%.2f), skipped",
+                 bad_samples, cur_t, cur_h_raw);
 
       if (bad_samples >= kBadSampleLimit)
       {
-        ESP_LOGW(TAG, "BME280 returned %u invalid samples in a row, re-initializing", bad_samples);
-        found = false; // следующая итерация выполнит bme.begin()
+        ESP_LOGW(TAG, "%s returned %u invalid samples in a row, re-initializing",
+                 sensor_name(active_sensor), bad_samples);
+        active_sensor = SensorType::None; // следующая итерация выполнит init_sensor()
         bad_samples = 0;
         reset_averages();
       }
@@ -167,8 +233,12 @@ void task_home_sensor_exec(void *pvParameters)
     float avg_p = sum_press / (buf_count ? buf_count : 1);
     uint8_t avg_h = static_cast<uint8_t>(roundf(static_cast<float>(sum_hum) / (buf_count ? buf_count : 1)));
 
-    ESP_LOGI(TAG, "BME280 cur T=%.2f C P=%.2f hPa H=%d%% avg(T,P,H) = %.2f C / %.2f hPa / %d%%",
-             cur_t, cur_p, cur_h, avg_t, avg_p, avg_h);
+    if (active_sensor == SensorType::BME280)
+      ESP_LOGI(TAG, "BME280 cur T=%.2f C P=%.2f hPa H=%d%% avg(T,P,H) = %.2f C / %.2f hPa / %d%%",
+               cur_t, cur_p, cur_h, avg_t, avg_p, avg_h);
+    else
+      ESP_LOGI(TAG, "SHT3x cur T=%.2f C H=%d%% avg(T,H) = %.2f C / %d%%",
+               cur_t, cur_h, avg_t, avg_h);
 
     // Формируем payload с усреднёнными значениями и отправляем в очередь.
     // ВАЖНО: после успешного xQueueSend() владение указателем переходит получателю,
