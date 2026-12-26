@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <cmath>
 #include <cstdio>
+#include <time.h>
 #include <esp_log.h>
 #include <type_traits>
 
@@ -207,88 +208,6 @@ bool OpenMeteo::process_meteo_data()
   return (_METEO_DATA_NUM_ == sent_cnt) ? true : false;
 }
 
-/**
- * Разбирает таблицу NOAA Kp forecast.
- *
- * @return true только если таблица найдена и разобрана хотя бы одна корректная
- *         строка; при ошибке/смене формата result не заполняется нулями
- *         «как будто Kp = 0».
- */
-bool parseMaxKpForecast(const String &txt, GeoMagneticKpMax &result)
-{
-  result = {0.0f, 0.0f, 0.0f};
-
-  // Найти начало таблицы
-  int pos = txt.indexOf("NOAA Kp index forecast");
-  if (pos == -1)
-  {
-    ESP_LOGW(TAG, "NOAA response has no 'NOAA Kp index forecast' table");
-    return false;
-  }
-
-  // Перейти к первой строке с данными (пропускаем 2 строки заголовка)
-  pos = txt.indexOf('\n', pos);
-  if (pos == -1)
-    return false;
-  pos = txt.indexOf('\n', pos + 1);
-  if (pos == -1)
-    return false;
-
-  int parsedRows = 0;
-  for (int i = 0; i < 8; i++)
-  {
-    int lineEnd = txt.indexOf('\n', pos);
-    if (lineEnd == -1)
-      break;
-
-    String line = txt.substring(pos, lineEnd);
-    pos = lineEnd + 1;
-
-    // Пропустить пустые строки
-    line.trim();
-    if (line.length() == 0)
-    {
-      i--;
-      continue;
-    }
-
-    // Удаляем интервал времени (первые 8 символов "00-03UT")
-    if (line.length() < 10)
-      continue;
-    line = line.substring(8);
-    line.trim();
-
-    // Строка должна содержать ровно три числа: сегодня/завтра/послезавтра
-    float v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    if (sscanf(line.c_str(), "%f %f %f", &v1, &v2, &v3) != 3)
-      continue;
-
-    // Kp — безразмерный индекс 0..9; NaN/Inf и мусор отбрасываем
-    if (!std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3) ||
-        v1 < 0.0f || v1 > 9.0f || v2 < 0.0f || v2 > 9.0f ||
-        v3 < 0.0f || v3 > 9.0f)
-      continue;
-
-    parsedRows++;
-
-    // Обновление максимумов
-    if (v1 > result.kpmax_today)
-      result.kpmax_today = v1;
-    if (v2 > result.kpmax_tomorrow)
-      result.kpmax_tomorrow = v2;
-    if (v3 > result.kpmax_tomorrow2)
-      result.kpmax_tomorrow2 = v3;
-  }
-
-  if (parsedRows == 0)
-  {
-    ESP_LOGW(TAG, "NOAA Kp forecast table contains no valid rows");
-    return false;
-  }
-
-  return true;
-}
-
 bool OpenMeteo::process_geomagnetic_data()
 {
   GeoMagneticKpMax kp;
@@ -301,25 +220,38 @@ bool OpenMeteo::process_geomagnetic_data()
     return false;
   }
 
-  if (!parseMaxKpForecast(geomag_str, kp))
+  if (!parseMaxKpForecast(geomag_str.c_str(), gmt_offset_sec, kp))
   {
     ESP_LOGE(TAG, "Failed to parse geomagnetic forecast, previous values kept");
     return false;
   }
 
-  GeoMagneticKpMax *payload = new GeoMagneticKpMax(); // !!! TODO удалить после обработки в получателе
+  const int64_t now_utc = static_cast<int64_t>(time(nullptr));
+  if (now_utc < 1577836800LL)
+  {
+    ESP_LOGW(TAG, "Clock not synchronized (now_utc=%lld), geomagnetic forecast skipped",
+             static_cast<long long>(now_utc));
+    return false;
+  }
+
+  if (!isGeoMagneticKpFresh(kp, now_utc))
+  {
+    ESP_LOGW(TAG, "Geomagnetic forecast is stale (Issued UTC=%lld, now UTC=%lld), skipped",
+             static_cast<long long>(kp.issued_utc), static_cast<long long>(now_utc));
+    return false;
+  }
+
+  GeoMagneticKpMax *payload = new (std::nothrow) GeoMagneticKpMax();
   if (!payload)
   {
     ESP_LOGE(TAG, "Failed to allocate GeoMagneticKpMax");
     return false;
   }
+  *payload = kp;
 
-  ESP_LOGI(TAG, "Kp1: %f Kp2: %f Kp3: %f", kp.kpmax_today, kp.kpmax_tomorrow, kp.kpmax_tomorrow2);
+  ESP_LOGI(TAG, "Geomagnetic forecast parsed: days=%u, issued_utc=%lld",
+           static_cast<unsigned>(kp.day_count), static_cast<long long>(kp.issued_utc));
   ESP_LOGI(TAG, "Max free heap block after geomag fetch: %d", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-
-  payload->kpmax_today = kp.kpmax_today;
-  payload->kpmax_tomorrow = kp.kpmax_tomorrow;
-  payload->kpmax_tomorrow2 = kp.kpmax_tomorrow2;
 
   QueDataItem_t qitem;
   qitem.type = QUE_DATATYPE_GEOMAGNETIC;
@@ -341,6 +273,12 @@ void OpenMeteo::set_config(const String &latitude, const String &longitude)
   lat = latitude;
   lon = longitude;
   ESP_LOGI(TAG, "OpenMeteo config updated: lat=%s lon=%s", lat.c_str(), lon.c_str());
+}
+
+void OpenMeteo::set_gmt_offset_sec(long offset_sec)
+{
+  gmt_offset_sec = offset_sec;
+  ESP_LOGI(TAG, "OpenMeteo GMT offset updated: %ld sec", gmt_offset_sec);
 }
 
 // HTTP helpers moved to NetProcessor; OpenMeteo will use gNetProcessor to perform requests.

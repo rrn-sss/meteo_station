@@ -30,7 +30,11 @@ LGFX tft; // Создать экземпляр LovyanGFX (драйвер дис�
 void task_tft_exec(void *pvParameters)
 {
   MeteoWidgets *meteo_widgets = MeteoWidgets::createInstance(tft); // Создать или получить единственный экземпляр MeteoWidgets
-  GeoMagneticKpMax geomag{0, 0, 0};                                // прогноз геомагнитной обстановки
+  GeoMagneticKpMax geomag{}; // прогноз геомагнитной обстановки
+  bool haveGeomag = false;
+  TickType_t lastGeomagSuccessTick = 0;
+  bool prevKpVisible[4] = {false, false, false, false};
+  float prevKpValue[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 
   // настройки tft
   if (!tft.init())
@@ -60,6 +64,7 @@ void task_tft_exec(void *pvParameters)
   OpenMeteoData latestMeteo[_METEO_DATA_NUM_];
   bool haveMeteo[_METEO_DATA_NUM_] = {false, false, false, false};
   TickType_t lastMeteoUpdateTick = 0; // время последнего обновления данных
+  bool haveMeteoTimestamp = false;    // тик 0 — валидная метка, поэтому нужен отдельный флаг
   bool prevMeteoValid = true;         // предыдущее состояние valid (для детекции перехода в stale)
 
   // Буферы для хранения данных домашнего и наружнего датчиков
@@ -70,11 +75,16 @@ void task_tft_exec(void *pvParameters)
   // Время последнего получения данных от датчиков (для timeout)
   TickType_t lastInSensorTick = 0;
   TickType_t lastOutSensorTick = 0;
+  bool haveInSensorTimestamp = false;  // тик 0 — валидная метка
+  bool haveOutSensorTimestamp = false; // тик 0 — валидная метка
   bool f_first = true;
   bool f_ota_widget_is_drawn = false;
   // Устанавливается при снятии BIT_OTA_UPDATE_BIT: экран обновления залил
   // дисплей целиком, поэтому нужно полностью восстановить все виджеты
   bool forceFullRedraw = false;
+  // Отложенная повторная попытка отрисовки текущего метео-виджета при ошибке
+  // аллокации спрайтов (не чаще раза в 1000 мс).
+  TftCurrentWidgetState currentWidgetState;
   // Виджет «невозможно обновить прошивку» (BIT_OTA_IMPOSSIBLE_BIT): рисуется
   // один раз, держится OTA_FAILED_WIDGET_SHOW_MS, затем бит снимает сам TFT-таск
   // и запускает полное восстановление обычного экрана.
@@ -130,7 +140,7 @@ void task_tft_exec(void *pvParameters)
         ota_failed_shown_tick = xTaskGetTickCount();
         f_ota_failed_widget_is_drawn = true;
       }
-      else if ((xTaskGetTickCount() - ota_failed_shown_tick) >= pdMS_TO_TICKS(OTA_FAILED_WIDGET_SHOW_MS))
+      else if (tft_tick_elapsed(xTaskGetTickCount(), ota_failed_shown_tick, pdMS_TO_TICKS(OTA_FAILED_WIDGET_SHOW_MS)))
       {
         // Показали N секунд — снимаем бит и полностью восстанавливаем экран
         xEventGroupClearBits(xEventGroup, BIT_OTA_IMPOSSIBLE_BIT);
@@ -195,6 +205,7 @@ void task_tft_exec(void *pvParameters)
 
     // Неблокирующий опрос очереди данных и обновление виджетов при поступлении новых данных
     bool meteoDataReceived = false; // флаг: были ли получены новые метеоданные в этой итерации
+    bool geomagReceived = false;    // флаг: были ли получены новые геомагнитные данные в этой итерации
     QueDataItem_t qitem;
     while (xQueueReceive(xQueue[PROTASK_TFT], &qitem, 0) == pdPASS) // вычитываем все доступные элементы очереди
     {
@@ -231,6 +242,7 @@ void task_tft_exec(void *pvParameters)
           latestMeteo[pdata->index] = *pdata;
           haveMeteo[pdata->index] = true;
           lastMeteoUpdateTick = xTaskGetTickCount();
+          haveMeteoTimestamp = true;
           meteoDataReceived = true;
           delete pdata;
         }
@@ -246,9 +258,10 @@ void task_tft_exec(void *pvParameters)
         {
           ESP_LOGI("TFT", "Got data GEOMAGNETIC from queue");
           // запоминаем геомагнитный прогноз в глобальной структуре
-          geomag.kpmax_today = pdata->kpmax_today;
-          geomag.kpmax_tomorrow = pdata->kpmax_tomorrow;
-          geomag.kpmax_tomorrow2 = pdata->kpmax_tomorrow2;
+          geomag = *pdata;
+          haveGeomag = true;
+          lastGeomagSuccessTick = xTaskGetTickCount();
+          geomagReceived = true;
 
           delete pdata;
         }
@@ -263,6 +276,7 @@ void task_tft_exec(void *pvParameters)
           inSensorData = *pdata;
           inSensorValid = true;
           lastInSensorTick = xTaskGetTickCount();
+          haveInSensorTimestamp = true;
 
           const uint8_t padding = 6;
           int x = 0;
@@ -290,6 +304,7 @@ void task_tft_exec(void *pvParameters)
           outSensorData = *pdata;
           outSensorValid = true;
           lastOutSensorTick = xTaskGetTickCount();
+          haveOutSensorTimestamp = true;
 
           ESP_LOGI("TFT", "Out sensor data received: temp=%.1f, hum=%.1f, charge=%u%%",
                    outSensorData.temperature, outSensorData.humidity, outSensorData.bat_charge);
@@ -318,13 +333,44 @@ void task_tft_exec(void *pvParameters)
       }
     }
 
+    // Доступность геомагнитного Kp: нужно синхронизированное время, данные не
+    // старше 30 минут с последнего получения и Issued не старше 36 часов.
+    const TickType_t nowTickForKp = xTaskGetTickCount();
+    const int64_t now_utc = static_cast<int64_t>(time(nullptr));
+    const bool kpAvailable = isGeoMagneticKpDisplayable(haveGeomag, haveTime, now_utc,
+        static_cast<uint32_t>(nowTickForKp), static_cast<uint32_t>(lastGeomagSuccessTick), geomag);
+
+    bool currentKpVisible[4] = {false, false, false, false};
+    float currentKpValue[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    bool kpStateChanged = false;
+    for (int idx = 1; idx < _METEO_DATA_NUM_; ++idx)
+    {
+      if (kpAvailable && haveMeteo[idx])
+      {
+        const OpenMeteoData &d = latestMeteo[idx];
+        if (d.date[0] != '\0')
+        {
+          const GeoMagneticKpDay *kpDay = findGeoMagneticKpForDate(geomag, d.date);
+          if (kpDay != nullptr)
+          {
+            currentKpVisible[idx] = true;
+            currentKpValue[idx] = kpDay->kpmax;
+          }
+        }
+      }
+      if (currentKpVisible[idx] != prevKpVisible[idx] ||
+          currentKpValue[idx] != prevKpValue[idx])
+      {
+        kpStateChanged = true;
+      }
+    }
+
     // Вычислить текущую валидность данных: данные устарели если прошло >= MAX_METEO_VALID_INTERVAL_MS
     bool meteoValid = false;
-    if (lastMeteoUpdateTick != 0)
+    if (haveMeteoTimestamp)
     {
       TickType_t now = xTaskGetTickCount();
-      TickType_t diff = (now >= lastMeteoUpdateTick) ? (now - lastMeteoUpdateTick) : portMAX_DELAY;
-      meteoValid = (diff < pdMS_TO_TICKS(MAX_METEO_VALID_INTERVAL_MS));
+      meteoValid = !tft_tick_elapsed(now, lastMeteoUpdateTick, pdMS_TO_TICKS(MAX_METEO_VALID_INTERVAL_MS));
     }
 
     // Проверить таймауты для комнатного и наружнего датчиков (если не получали > MAX_METEO_VALID_INTERVAL_MS — сбросить valid)
@@ -332,24 +378,18 @@ void task_tft_exec(void *pvParameters)
       TickType_t now = xTaskGetTickCount();
       bool sensorsChanged = false;
 
-      if (inSensorValid && lastInSensorTick != 0)
+      if (inSensorValid && haveInSensorTimestamp &&
+          tft_tick_elapsed(now, lastInSensorTick, pdMS_TO_TICKS(MAX_METEO_VALID_INTERVAL_MS)))
       {
-        TickType_t diff = (now >= lastInSensorTick) ? (now - lastInSensorTick) : portMAX_DELAY;
-        if (diff >= pdMS_TO_TICKS(MAX_METEO_VALID_INTERVAL_MS))
-        {
-          inSensorValid = false;
-          sensorsChanged = true;
-        }
+        inSensorValid = false;
+        sensorsChanged = true;
       }
 
-      if (outSensorValid && lastOutSensorTick != 0)
+      if (outSensorValid && haveOutSensorTimestamp &&
+          tft_tick_elapsed(now, lastOutSensorTick, pdMS_TO_TICKS(MAX_METEO_VALID_INTERVAL_MS)))
       {
-        TickType_t diff = (now >= lastOutSensorTick) ? (now - lastOutSensorTick) : portMAX_DELAY;
-        if (diff >= pdMS_TO_TICKS(MAX_METEO_VALID_INTERVAL_MS))
-        {
-          outSensorValid = false;
-          sensorsChanged = true;
-        }
+        outSensorValid = false;
+        sensorsChanged = true;
       }
 
       if (sensorsChanged)
@@ -373,27 +413,27 @@ void task_tft_exec(void *pvParameters)
     // 1) Получены новые данные (meteoDataReceived) → отрисовать с valid=true
     // 2) Данные стали невалидными (переход prevMeteoValid → !meteoValid) → отрисовать с valid=false
     // 3) Восстановление экрана после OTA-виджета (forceFullRedraw) → по фактической валидности
-    bool needRedraw = meteoDataReceived || (prevMeteoValid && !meteoValid) || forceFullRedraw;
+    // 4) Изменилось состояние Kp или получены новые геомагнитные данные
+    bool needRedraw = meteoDataReceived || (prevMeteoValid && !meteoValid) || forceFullRedraw ||
+                      kpStateChanged || geomagReceived;
 
     if (needRedraw)
     {
       // Свежие данные → valid=true; при устаревании → false; при восстановлении
-      // после OTA → по фактическому состоянию meteoValid (старые данные не должны
-      // выглядеть свежими, свежие — не должны гаснуть)
-      bool validFlag = meteoDataReceived ? true : (forceFullRedraw ? meteoValid : false);
+      // после OTA / обновлении Kp → по фактическому состоянию meteoValid
+      bool validFlag = meteoDataReceived ? true
+                                         : ((forceFullRedraw || kpStateChanged || geomagReceived) ? meteoValid : false);
 
       // Current weather widget
       if (haveMeteo[METEO_DATA_CURRENT])
       {
         OpenMeteoData &d = latestMeteo[METEO_DATA_CURRENT];
-        meteo_widgets->draw_meteo_current_widget(MeteoWidgets::getScreenWidth() - MeteoWidgets::getWidgetCurW(),
-                                                 MeteoWidgets::METEO_CURRENT_Y,
-                                                 d.temperature,
-                                                 static_cast<uint8_t>(d.relative_humidity),
-                                                 d.wind_speed,
-                                                 static_cast<uint16_t>(d.wind_direction),
-                                                 static_cast<uint8_t>(d.weather_code), validFlag);
-        meteo_widgets->draw_city_name_widget(MeteoWidgets::CITY_NAME_X, MeteoWidgets::CITY_NAME_Y, cityName);
+        // Городская надпись рисуется внутри tft_try_draw_current_widget после виджета.
+        tft_try_draw_current_widget(meteo_widgets, d, validFlag, xTaskGetTickCount(), cityName, currentWidgetState);
+      }
+      else
+      {
+        currentWidgetState.retryPending = false;
       }
 
       // Forecast widgets (indices 1..3)
@@ -423,9 +463,7 @@ void task_tft_exec(void *pvParameters)
             strncpy(dateDisplay, "--", sizeof(dateDisplay) - 1);
           dateDisplay[sizeof(dateDisplay) - 1] = '\0';
 
-          float kp = (idx == METEO_DATA_FORECAST_TODAY)      ? geomag.kpmax_today
-                     : (idx == METEO_DATA_FORECAST_TOMORROW) ? geomag.kpmax_tomorrow
-                                                             : geomag.kpmax_tomorrow2;
+          float kp = currentKpValue[idx];
 
           // Log heap state before forecast widget for debugging
           ESP_LOGI("HEAP", "Before forecast[%d]: Free: %u, largest block: %u, PSRAM free: %u",
@@ -444,6 +482,14 @@ void task_tft_exec(void *pvParameters)
                                                     String(dateDisplay), kp, validFlag);
         }
       }
+    }
+
+    // Повторная попытка отрисовки текущего метео-виджета после ошибки
+    // аллокации спрайтов: не чаще одного раза в 1000 мс, координаты прежние.
+    if (!needRedraw && currentWidgetState.retryPending && haveMeteo[METEO_DATA_CURRENT])
+    {
+      OpenMeteoData &d = latestMeteo[METEO_DATA_CURRENT];
+      tft_retry_draw_current_widget(meteo_widgets, d, meteoValid, xTaskGetTickCount(), cityName, currentWidgetState);
     }
 
     // Восстановление полного состояния экрана после OTA-виджета.
@@ -476,6 +522,13 @@ void task_tft_exec(void *pvParameters)
         meteo_widgets->draw_city_name_widget(MeteoWidgets::CITY_NAME_X, MeteoWidgets::CITY_NAME_Y, cityName);
 
       forceFullRedraw = false;
+    }
+
+    // Обновить предыдущее состояние видимости/значения Kp
+    for (int idx = 1; idx < _METEO_DATA_NUM_; ++idx)
+    {
+      prevKpVisible[idx] = currentKpVisible[idx];
+      prevKpValue[idx] = currentKpValue[idx];
     }
 
     // Обновить предыдущее состояние valid

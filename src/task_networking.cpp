@@ -73,6 +73,18 @@ void task_networking_exec(void *pvParameters)
                cfg.latitude, cfg.longitude);
     }
 
+    long gmtOffsetSec = 3 * 60 * 60;
+    long parsedGmtOffset = 0;
+    if (CfgValidate::parseLong(cfg.gmt_offset_sec, -43200, 50400, parsedGmtOffset))
+    {
+      gmtOffsetSec = parsedGmtOffset;
+    }
+    else if (cfg.gmt_offset_sec[0] != '\0')
+    {
+      ESP_LOGW("NETWORKING", "Invalid gmt_offset_sec '%s', using default %ld", cfg.gmt_offset_sec, gmtOffsetSec);
+    }
+    openMeteo->set_gmt_offset_sec(gmtOffsetSec);
+
     // Настроить NTP из сохранённой конфигурации (реализовано в NetProcessor)
     if (!net.configureNTPFromConfig())
     {

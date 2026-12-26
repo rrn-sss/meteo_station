@@ -644,17 +644,28 @@ bool MeteoWidgets::draw_geomagnetic_widget(uint8_t kr, lgfx::LGFX_Sprite &nested
   }
   else
   {
-    // В наборе иконок есть только kr1..kr8, а NOAA возвращает Kp 0..9.
-    // Ограничиваем индекс, чтобы не запрашивать несуществующий файл
-    // (ошибка в логе и пустой виджет).
-    if (kr < 1)
-      kr = 1;
-    else if (kr > 8)
-      kr = 8;
-
-    String strname = "/icons/" + String(GEOMAGNETIC_SPRITE_WH) + "/" + "kr" + String(kr) + "_" + String(GEOMAGNETIC_SPRITE_WH) + ".png";
-    if (draw_png_2_sprite(strname, sprite_24))
+    if (kr == 0)
+    {
+      // Kp=0: программная отрисовка цифры «0» (в наборе есть только kr1..kr8).
+      sprite_24.fillSprite(WIDGET_BG_COLOR);
+      sprite_24.setFont(&fonts::Font4);
+      sprite_24.setTextColor(TFT_WHITE, WIDGET_BG_COLOR);
+      sprite_24.setTextDatum(MC_DATUM);
+      sprite_24.drawString(String("0"), GEOMAGNETIC_SPRITE_WH / 2, GEOMAGNETIC_SPRITE_WH / 2);
       sprite_24.pushSprite(&bg_sprite, 0, 0, TFT_TRANSPARENT);
+    }
+    else
+    {
+      // В наборе иконок есть только kr1..kr8, а NOAA возвращает Kp 0..9.
+      // Ограничиваем индекс, чтобы не запрашивать несуществующий файл
+      // (ошибка в логе и пустой виджет).
+      if (kr > 8)
+        kr = 8;
+
+      String strname = "/icons/" + String(GEOMAGNETIC_SPRITE_WH) + "/" + "kr" + String(kr) + "_" + String(GEOMAGNETIC_SPRITE_WH) + ".png";
+      if (draw_png_2_sprite(strname, sprite_24))
+        sprite_24.pushSprite(&bg_sprite, 0, 0, TFT_TRANSPARENT);
+    }
   }
 
   bg_sprite.pushSprite(&nested_sprite, nested_pos_x, nested_pos_y, TFT_BLACK);
@@ -679,7 +690,21 @@ bool MeteoWidgets::draw_meteo_current_widget(int scr_x_pos, int scr_y_pos, float
 bool MeteoWidgets::draw_meteo_current_icon_widget(int scr_x_pos, int scr_y_pos, uint8_t weather_code, bool valid)
 {
   if (!valid)
-    return false;
+  {
+    // При невалидных данных очищаем область иконки фоном виджета
+    lgfx::LGFX_Sprite bg_sprite(&tft);
+    bg_sprite.setPsram(true);
+    if (!bg_sprite.createSprite(ICON_WH, ICON_WH))
+    {
+      ESP_LOGE("WIDGET", "createSprite (bg, invalid) failed!");
+      ESP_LOGI("WIDGET", "Heap largest free block: %u", heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+      return false;
+    }
+    bg_sprite.fillSprite(WIDGET_BG_COLOR);
+    bg_sprite.pushSprite(scr_x_pos, scr_y_pos);
+    bg_sprite.deleteSprite();
+    return true;
+  }
 
   lgfx::LGFX_Sprite widget_bg_for_sprite(&tft);
   lgfx::LGFX_Sprite sprite_128(&tft);
@@ -740,33 +765,33 @@ bool MeteoWidgets::draw_meteo_current_info_widget(int scr_x_pos, int scr_y_pos, 
     if (!temp_cur_sprite.createSprite(TEMP_CUR_SPRITE_W, TEMP_CUR_SPRITE_H))
     {
       ESP_LOGE("WIDGET", "createSprite(temp_cur_sprite) failed in current info! Heap largest free block: %u", heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-    }
-    else
-    {
-      temp_cur_sprite.setTextColor(getTempColor(cur_temp), TFT_TRANSPARENT);
-      temp_cur_sprite.fillSprite(TFT_TRANSPARENT);
-      if (xSemaphoreTake(xLittleFSMutex, pdMS_TO_TICKS(5000)) != pdTRUE)
-      {
-        ESP_LOGE("WIDGET", "Failed to acquire LittleFS mutex for current info font");
-        temp_cur_sprite.deleteSprite();
-        info_sprite.deleteSprite();
-        return false;
-      }
-      const bool temp_font_ok = temp_cur_sprite.loadFont(LittleFS, "/arial_cyr56.vlw");
-      xSemaphoreGive(xLittleFSMutex);
-      if (!temp_font_ok)
-      {
-        ESP_LOGE("WIDGET", "loadFont(/arial_cyr56.vlw) failed in current info");
-        temp_cur_sprite.deleteSprite();
-        info_sprite.deleteSprite();
-        return false;
-      }
-      temp_cur_sprite.setTextDatum(MC_DATUM);
-      temp_cur_sprite.drawString(String(static_cast<int8_t>(round(cur_temp))) + "°", TEMP_CUR_SPRITE_W / 2, TEMP_CUR_SPRITE_H / 2);
-      temp_cur_sprite.unloadFont();
-      temp_cur_sprite.pushSprite(&info_sprite, 4, 0, TFT_TRANSPARENT);
       temp_cur_sprite.deleteSprite();
+      info_sprite.deleteSprite();
+      return false;
     }
+    temp_cur_sprite.setTextColor(getTempColor(cur_temp), TFT_TRANSPARENT);
+    temp_cur_sprite.fillSprite(TFT_TRANSPARENT);
+    if (xSemaphoreTake(xLittleFSMutex, pdMS_TO_TICKS(5000)) != pdTRUE)
+    {
+      ESP_LOGE("WIDGET", "Failed to acquire LittleFS mutex for current info font");
+      temp_cur_sprite.deleteSprite();
+      info_sprite.deleteSprite();
+      return false;
+    }
+    const bool temp_font_ok = temp_cur_sprite.loadFont(LittleFS, "/arial_cyr56.vlw");
+    xSemaphoreGive(xLittleFSMutex);
+    if (!temp_font_ok)
+    {
+      ESP_LOGE("WIDGET", "loadFont(/arial_cyr56.vlw) failed in current info");
+      temp_cur_sprite.deleteSprite();
+      info_sprite.deleteSprite();
+      return false;
+    }
+    temp_cur_sprite.setTextDatum(MC_DATUM);
+    temp_cur_sprite.drawString(String(static_cast<int8_t>(round(cur_temp))) + "°", TEMP_CUR_SPRITE_W / 2, TEMP_CUR_SPRITE_H / 2);
+    temp_cur_sprite.unloadFont();
+    temp_cur_sprite.pushSprite(&info_sprite, 4, 0, TFT_TRANSPARENT);
+    temp_cur_sprite.deleteSprite();
   }
 
   // push info sprite so it aligns with icon and reproduces original appearance
@@ -928,7 +953,15 @@ bool MeteoWidgets::draw_meteo_forecast_widget(int scr_x_pos, int scr_y_pos, floa
       precip_for_sprite.deleteSprite();
     }
 
-    draw_geomagnetic_widget(static_cast<int>(kp_max), widget_bg_for_sprite, 5, DAY_FOR_SPRITE_H + 5);
+    if (std::isfinite(kp_max) && kp_max >= 0.0f)
+    {
+      draw_geomagnetic_widget(static_cast<int>(kp_max), widget_bg_for_sprite, 5, DAY_FOR_SPRITE_H + 5);
+    }
+    else
+    {
+      // Скрыть Kp: очищаем только область иконки, не меняя раскладку
+      widget_bg_for_sprite.fillRect(5, DAY_FOR_SPRITE_H + 5, GEOMAGNETIC_SPRITE_WH, GEOMAGNETIC_SPRITE_WH, WIDGET_BG_COLOR);
+    }
   }
   widget_bg_for_sprite.drawRoundRect(0, 0, WIDGET_FOR_W, WIDGET_FOR_H, 8, TFT_WHITE);
   widget_bg_for_sprite.pushSprite(scr_x_pos, scr_y_pos);
