@@ -133,7 +133,6 @@ static void send_out_sensor_to_queues(const OutSensorData_t &data)
 static uint8_t nrf24_read_fifo_packets()
 {
   uint8_t packets_read = 0;
-  bool failed = false;
 
   // FIFO nRF24 вмещает максимум 3 пакета, поэтому читаем не более 3 за вызов
   for (uint8_t i = 0; i < kMaxFifoPayloadsPerPoll && radio.available(); ++i)
@@ -149,7 +148,6 @@ static uint8_t nrf24_read_fifo_packets()
     {
       ESP_LOGW("NRF24", "Invalid OutSensorData packet ignored: T=%.2f H=%.2f P=%u BAT=%u",
                data.temperature, data.humidity, data.pressure, data.bat_charge);
-      failed = true;
       continue;
     }
 
@@ -201,9 +199,6 @@ static uint8_t nrf24_read_fifo_packets()
         g_window_min_data.bat_charge = data.bat_charge;
     }
   }
-
-  if (failed)
-    radio.failureDetected = true;
 
   return packets_read;
 }
