@@ -409,6 +409,12 @@ void task_tft_exec(void *pvParameters)
       }
     }
 
+    // Полная перерисовка после fillScreen OTA-виджета: сбрасываем кэш текущей
+    // иконки/города до вычисления needRedraw, чтобы они гарантированно
+    // перерисовались заново.
+    if (forceFullRedraw)
+      meteo_widgets->reset_current_weather_cache();
+
     // Определить, нужно ли перерисовать виджеты:
     // 1) Получены новые данные (meteoDataReceived) → отрисовать с valid=true
     // 2) Данные стали невалидными (переход prevMeteoValid → !meteoValid) → отрисовать с valid=false

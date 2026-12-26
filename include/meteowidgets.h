@@ -191,6 +191,14 @@ public:
   void reset_battery_cache();
 
   /**
+   * @brief Сбросить кэш текущей иконки погоды и названия города.
+   *
+   * Вызывать после полной заливки экрана (fillScreen: init, OTA-виджеты,
+   * восстановление после OTA), чтобы иконка и город были перерисованы заново.
+   */
+  void reset_current_weather_cache();
+
+  /**
    * @brief Рисование простого информационного виджета во время обновления
    * Отрисовывает фон как у остальных виджетов и центрированный текст
    * "Update is processing. Please wait."
@@ -265,6 +273,16 @@ private:
   fs::File pngfile;
   /** @brief Последний закешированный уровень батареи (0..100), 255 = unset */
   uint8_t lastBatteryLevel = 255;
+  /** @brief Кэш отображённой иконки текущей погоды */
+  bool currentIconCacheValid = false;
+  String currentIconCachePath;
+  int32_t currentIconCacheX = 0;
+  int32_t currentIconCacheY = 0;
+  /** @brief Кэш отображённого названия города (после усечения) */
+  bool cityNameCacheValid = false;
+  String cityNameCacheText;
+  uint16_t cityNameCacheX = 0;
+  uint16_t cityNameCacheY = 0;
   // Все `TFT_eSprite` теперь создаются локально в реализациях методов
 
   /** @brief Ширина экрана */

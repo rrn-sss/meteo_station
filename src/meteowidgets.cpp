@@ -1,5 +1,6 @@
 #include "meteowidgets.h"
 #include "tasks_common.h"
+#include <algorithm>
 #include <cmath>
 #include <ctime>
 #include <esp_heap_caps.h>
@@ -10,6 +11,59 @@ MeteoWidgets *MeteoWidgets::currentInstance = nullptr;
 
 // Файловый указатель на целевой спрайт, используемый колбэками PNG
 static lgfx::LGFX_Sprite *s_pngTarget = nullptr;
+
+namespace
+{
+// Пуш спрайта на TFT с исключением прямоугольника города (CITY_NAME_*),
+// чтобы иконка/информация текущей погоды не затирали городскую надпись.
+void push_sprite_excluding_city(LGFX &tft, lgfx::LGFX_Sprite &sprite, int32_t dst_x, int32_t dst_y)
+{
+  int32_t prev_x = 0, prev_y = 0, prev_w = 0, prev_h = 0;
+  tft.getClipRect(&prev_x, &prev_y, &prev_w, &prev_h);
+
+  const int32_t px0 = dst_x;
+  const int32_t py0 = dst_y;
+  const int32_t px1 = dst_x + sprite.width();
+  const int32_t py1 = dst_y + sprite.height();
+
+  const int32_t city_x0 = MeteoWidgets::CITY_NAME_X;
+  const int32_t city_y0 = MeteoWidgets::CITY_NAME_Y;
+  const int32_t city_x1 = city_x0 + MeteoWidgets::CITY_NAME_W;
+  const int32_t city_y1 = city_y0 + MeteoWidgets::CITY_NAME_H;
+
+  const int32_t ix0 = std::max(px0, city_x0);
+  const int32_t iy0 = std::max(py0, city_y0);
+  const int32_t ix1 = std::min(px1, city_x1);
+  const int32_t iy1 = std::min(py1, city_y1);
+
+  if (ix0 >= ix1 || iy0 >= iy1)
+  {
+    sprite.pushSprite(dst_x, dst_y);
+    return;
+  }
+
+  auto push_clipped = [&](int32_t rx, int32_t ry, int32_t rw, int32_t rh)
+  {
+    if (rw <= 0 || rh <= 0)
+      return;
+    const int32_t cx0 = std::max(rx, prev_x);
+    const int32_t cy0 = std::max(ry, prev_y);
+    const int32_t cx1 = std::min(rx + rw, prev_x + prev_w);
+    const int32_t cy1 = std::min(ry + rh, prev_y + prev_h);
+    if (cx0 >= cx1 || cy0 >= cy1)
+      return;
+    tft.setClipRect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+    sprite.pushSprite(dst_x, dst_y);
+  };
+
+  push_clipped(px0, py0, px1 - px0, iy0 - py0); // выше города
+  push_clipped(px0, iy1, px1 - px0, py1 - iy1); // ниже города
+  push_clipped(px0, iy0, ix0 - px0, iy1 - iy0); // левее города
+  push_clipped(ix1, iy0, px1 - ix1, iy1 - iy0); // правее города
+
+  tft.setClipRect(prev_x, prev_y, prev_w, prev_h);
+}
+} // namespace
 
 // LovyanGFX filesystem overloads will be used (loadFont(LittleFS, "/file.vlw"))
 
@@ -107,6 +161,7 @@ void MeteoWidgets::init()
 {
   tft.setRotation(1);
   tft.fillScreen(WIDGET_BG_COLOR);
+  reset_current_weather_cache();
 
   // Предзагружаем иконки статуса один раз; при неудаче повторим попытку
   // в draw_connection_state_widget() на следующем вызове.
@@ -701,10 +756,17 @@ bool MeteoWidgets::draw_meteo_current_icon_widget(int scr_x_pos, int scr_y_pos, 
       return false;
     }
     bg_sprite.fillSprite(WIDGET_BG_COLOR);
-    bg_sprite.pushSprite(scr_x_pos, scr_y_pos);
+    push_sprite_excluding_city(tft, bg_sprite, scr_x_pos, scr_y_pos);
     bg_sprite.deleteSprite();
+    currentIconCacheValid = false; // иконка очищена и больше не отображена
     return true;
   }
+
+  WeatherInfo wi = getWeatherInfo(weather_code);
+  String strname = "/icons/" + String(ICON_WH) + "/" + wi.iconName;
+  if (currentIconCacheValid && currentIconCachePath == strname &&
+      currentIconCacheX == scr_x_pos && currentIconCacheY == scr_y_pos)
+    return true;
 
   lgfx::LGFX_Sprite widget_bg_for_sprite(&tft);
   lgfx::LGFX_Sprite sprite_128(&tft);
@@ -729,14 +791,26 @@ bool MeteoWidgets::draw_meteo_current_icon_widget(int scr_x_pos, int scr_y_pos, 
   ESP_LOGI("WIDGET", "Draw widget METEO_CURRENT_ICON");
 
   // sprite_128.fillSprite(WIDGET_BG_COLOR);
-  WeatherInfo wi = getWeatherInfo(weather_code);
-  String strname = "/icons/" + String(ICON_WH) + "/" + wi.iconName;
-  if (draw_png_2_sprite(strname, sprite_128))
+  const bool png_ok = draw_png_2_sprite(strname, sprite_128);
+  if (png_ok)
     sprite_128.pushSprite(&widget_bg_for_sprite, 0, 0, TFT_BLACK);
   sprite_128.deleteSprite();
 
-  widget_bg_for_sprite.pushSprite(scr_x_pos, scr_y_pos);
+  push_sprite_excluding_city(tft, widget_bg_for_sprite, scr_x_pos, scr_y_pos);
   widget_bg_for_sprite.deleteSprite();
+
+  if (png_ok)
+  {
+    currentIconCacheValid = true;
+    currentIconCachePath = strname;
+    currentIconCacheX = scr_x_pos;
+    currentIconCacheY = scr_y_pos;
+  }
+  else
+  {
+    // PNG не декодирован: на экране фон без иконки, повторная попытка нужна
+    currentIconCacheValid = false;
+  }
 
   return true;
 }
@@ -795,7 +869,7 @@ bool MeteoWidgets::draw_meteo_current_info_widget(int scr_x_pos, int scr_y_pos, 
   }
 
   // push info sprite so it aligns with icon and reproduces original appearance
-  info_sprite.pushSprite(scr_x_pos, scr_y_pos);
+  push_sprite_excluding_city(tft, info_sprite, scr_x_pos, scr_y_pos);
   info_sprite.deleteSprite();
   return true;
 }
@@ -1079,6 +1153,9 @@ bool MeteoWidgets::draw_home_in_data_widget(int scr_x_pos, int scr_y_pos, float 
   humidity_sprite.deleteSprite();
 
   widget_bg_cur_sprite.pushSprite(scr_x_pos + (WIDGET_HOME_W - HOME_ICON_WH), scr_y_pos);
+  // Home_in перекрывает часть города — инвалидируем кэш города, чтобы
+  // последующий draw_city_name_widget восстановил надпись поверх.
+  cityNameCacheValid = false;
   widget_bg_cur_sprite.deleteSprite();
   return true;
 }
@@ -1302,6 +1379,16 @@ bool MeteoWidgets::draw_city_name_widget(uint16_t pos_x, uint16_t pos_y, const S
   const uint16_t w = CITY_NAME_W;
   const uint16_t h = CITY_NAME_H;
 
+  // Prepare text: truncate to 24 characters
+  String text = cityName;
+  if (text.length() > 15 * 2)
+    text = text.substring(0, 15 * 2);
+
+  // Avoid unnecessary redraw when displayed text and position haven't changed
+  if (cityNameCacheValid && cityNameCacheText == text &&
+      cityNameCacheX == pos_x && cityNameCacheY == pos_y)
+    return true;
+
   // Use a background sprite and an inner sprite for text, then push with transparency
   lgfx::LGFX_Sprite widget_bg_cur_sprite(&tft);
   widget_bg_cur_sprite.setPsram(true);
@@ -1322,11 +1409,6 @@ bool MeteoWidgets::draw_city_name_widget(uint16_t pos_x, uint16_t pos_y, const S
     return false;
   }
   sprite.fillSprite(TFT_TRANSPARENT);
-
-  // Prepare text: truncate to 24 characters
-  String text = cityName;
-  if (text.length() > 15 * 2)
-    text = text.substring(0, 15 * 2);
 
   // Draw centered text using font arial_cyr18 and DATETIME_COLOR
   if (xSemaphoreTake(xLittleFSMutex, pdMS_TO_TICKS(5000)) != pdTRUE)
@@ -1356,6 +1438,11 @@ bool MeteoWidgets::draw_city_name_widget(uint16_t pos_x, uint16_t pos_y, const S
 
   widget_bg_cur_sprite.pushSprite(pos_x, pos_y, TFT_TRANSPARENT);
   widget_bg_cur_sprite.deleteSprite();
+
+  cityNameCacheValid = true;
+  cityNameCacheText = text;
+  cityNameCacheX = pos_x;
+  cityNameCacheY = pos_y;
 
   return true;
 }
@@ -1410,6 +1497,12 @@ void MeteoWidgets::reset_battery_cache()
   lastBatteryLevel = 255; // 255 = «не установлено» — следующая отрисовка всегда выполнится
 }
 
+void MeteoWidgets::reset_current_weather_cache()
+{
+  currentIconCacheValid = false;
+  cityNameCacheValid = false;
+}
+
 bool MeteoWidgets::draw_update_processing_widget()
 {
   // Fill entire screen with background color first
@@ -1419,6 +1512,7 @@ bool MeteoWidgets::draw_update_processing_widget()
   // сбрасываем кэш, иначе она не восстановится до смены уровня заряда
   // (см. reset_battery_cache)
   reset_battery_cache();
+  reset_current_weather_cache();
 
   // Draw a rounded red framed rectangle centered on screen
   const uint16_t margin = 20;
@@ -1461,6 +1555,7 @@ bool MeteoWidgets::draw_update_failed_widget()
   // Экран залит целиком — иконка батареи физически удалена с дисплея,
   // сбрасываем кэш (см. reset_battery_cache).
   reset_battery_cache();
+  reset_current_weather_cache();
 
   // Draw a rounded orange framed rectangle centered on screen
   const uint16_t margin = 20;
