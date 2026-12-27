@@ -11,6 +11,8 @@ MeteoWidgets *MeteoWidgets::currentInstance = nullptr;
 
 // Файловый указатель на целевой спрайт, используемый колбэками PNG
 static lgfx::LGFX_Sprite *s_pngTarget = nullptr;
+// Фон для смешивания альфы PNGdec (0xffffffff — альфа игнорируется, прежнее поведение)
+static uint32_t s_pngBackground = 0xffffffff;
 
 namespace
 {
@@ -220,7 +222,7 @@ int MeteoWidgets::pngDraw128Callback(PNGDRAW *pDraw)
   uint16_t lineBuffer[128];
   if (!s_pngTarget)
     return 0;
-  currentInstance->png.getLineAsRGB565(pDraw, lineBuffer, PNG_RGB565_BIG_ENDIAN, 0xffffffff);
+  currentInstance->png.getLineAsRGB565(pDraw, lineBuffer, PNG_RGB565_BIG_ENDIAN, s_pngBackground);
   s_pngTarget->pushImage(0, 0 + pDraw->y, pDraw->iWidth, 1, lineBuffer);
   return 1;
 }
@@ -295,7 +297,7 @@ int32_t MeteoWidgets::pngSeekCallback(PNGFILE *page, int32_t position)
   return f->seek(position);
 }
 
-bool MeteoWidgets::draw_png_2_sprite(const String &png_file_name, lgfx::LGFX_Sprite &target)
+bool MeteoWidgets::draw_png_2_sprite(const String &png_file_name, lgfx::LGFX_Sprite &target, bool blend_with_widget_bg)
 {
   // Проверка валидности currentInstance (защита от race condition)
   if (currentInstance == nullptr)
@@ -320,11 +322,15 @@ bool MeteoWidgets::draw_png_2_sprite(const String &png_file_name, lgfx::LGFX_Spr
   }
 
   s_pngTarget = &target;
+  // PNGdec ждёт фон в RGB888 с порядком BGR: WIDGET_BG_COLOR (TFT_DARKGREY 0x7BEF)
+  // = RGB888 (123,125,123) = 0x7B7D7B. Только для погодных PNG.
+  s_pngBackground = blend_with_widget_bg ? 0x7B7D7B : 0xffffffff;
   int16_t rc = png.open(png_file_name.c_str(), pngOpenCallback, pngCloseCallback, pngReadCallback, pngSeekCallback, pngDraw128Callback);
   if (rc != PNG_SUCCESS)
   {
     ESP_LOGE("PNG", "Failed to open PNG: %s, error code: %d", png_file_name.c_str(), rc);
     s_pngTarget = nullptr;
+    s_pngBackground = 0xffffffff;
     xSemaphoreGive(xLittleFSMutex);
     return false;
   }
@@ -336,6 +342,7 @@ bool MeteoWidgets::draw_png_2_sprite(const String &png_file_name, lgfx::LGFX_Spr
   // Close the PNG and clear the target pointer.
   png.close();
   s_pngTarget = nullptr;
+  s_pngBackground = 0xffffffff;
 
   // Освобождаем мьютекс LittleFS
   xSemaphoreGive(xLittleFSMutex);
@@ -791,7 +798,7 @@ bool MeteoWidgets::draw_meteo_current_icon_widget(int scr_x_pos, int scr_y_pos, 
   ESP_LOGI("WIDGET", "Draw widget METEO_CURRENT_ICON");
 
   // sprite_128.fillSprite(WIDGET_BG_COLOR);
-  const bool png_ok = draw_png_2_sprite(strname, sprite_128);
+  const bool png_ok = draw_png_2_sprite(strname, sprite_128, true);
   if (png_ok)
     sprite_128.pushSprite(&widget_bg_for_sprite, 0, 0, TFT_BLACK);
   sprite_128.deleteSprite();
@@ -918,7 +925,7 @@ bool MeteoWidgets::draw_meteo_forecast_widget(int scr_x_pos, int scr_y_pos, floa
       WeatherInfo wi = getWeatherInfo(weather_code);
       String strname = wi.iconName;
       strname = "/icons/" + String(ICON_WH) + "/" + strname;
-      if (draw_png_2_sprite(strname, sprite_128))
+      if (draw_png_2_sprite(strname, sprite_128, true))
         sprite_128.pushSprite(&widget_bg_for_sprite, 0, 0, TFT_BLACK);
       sprite_128.deleteSprite();
     }

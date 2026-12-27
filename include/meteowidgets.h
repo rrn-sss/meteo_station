@@ -484,9 +484,11 @@ private:
    * @brief Рисование PNG до 128*128 в спрайт
    * @param png_file_name Имя файла PNG
    * @param target Спрайт в который будет рисоваться
+   * @param blend_with_widget_bg Смешивать полупрозрачность PNG с фоном виджета
+   *        (WIDGET_BG_COLOR) вместо игнорирования альфы; только для погодных PNG
    * @return true при успехе, false при ошибке
    */
-  bool draw_png_2_sprite(const String &png_file_name, lgfx::LGFX_Sprite &target);
+  bool draw_png_2_sprite(const String &png_file_name, lgfx::LGFX_Sprite &target, bool blend_with_widget_bg = false);
 
   /**
    * @brief Рисование виджета влажности
