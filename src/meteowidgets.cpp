@@ -510,7 +510,7 @@ bool MeteoWidgets::draw_current_date_widget(uint16_t pos_x, uint16_t pos_y, cons
   return true;
 }
 
-bool MeteoWidgets::draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::LGFX_Sprite &nested_sprite, uint16_t nested_pos_x, uint16_t nested_pos_y)
+bool MeteoWidgets::draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::LGFX_Sprite &nested_sprite, uint16_t nested_pos_x, uint16_t nested_pos_y, bool transparent_bg)
 {
   lgfx::LGFX_Sprite widget_bg_for_wind(&tft);
   lgfx::LGFX_Sprite sprite_48(&tft);
@@ -569,6 +569,9 @@ bool MeteoWidgets::draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::L
     return false;
   }
 
+  if (transparent_bg)
+    widget_bg_for_wind.setTextColor(TFT_WHITE, WIDGET_BG_COLOR);
+
   String wind_dir_str = "";
   if ((wind_dir >= 338 && wind_dir < 360) || ((wind_dir >= 0 && wind_dir < 23)))
     wind_dir_str = "C";
@@ -598,7 +601,7 @@ bool MeteoWidgets::draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::L
   }
   else
   {
-    windtxt_for_sprite.fillSprite(TFT_TRANSPARENT);
+    windtxt_for_sprite.fillSprite(transparent_bg ? WIDGET_BG_COLOR : TFT_TRANSPARENT);
     if (xSemaphoreTake(xLittleFSMutex, pdMS_TO_TICKS(5000)) != pdTRUE)
     {
       ESP_LOGE("WIDGET", "Failed to acquire LittleFS mutex for windtxt font");
@@ -615,6 +618,8 @@ bool MeteoWidgets::draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::L
       widget_bg_for_wind.deleteSprite();
       return false;
     }
+    if (transparent_bg)
+      windtxt_for_sprite.setTextColor(TFT_WHITE, WIDGET_BG_COLOR);
     windtxt_for_sprite.setTextDatum(MC_DATUM);
     windtxt_for_sprite.drawString(String(static_cast<uint8_t>(std::round(wind_speed))) + " м/с", WINDTXT_FOR_WIND_W / 2, WINDTXT_FOR_WIND_H / 2);
     windtxt_for_sprite.unloadFont();
@@ -622,7 +627,7 @@ bool MeteoWidgets::draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::L
     windtxt_for_sprite.deleteSprite();
   }
 
-  widget_bg_for_wind.pushSprite(&nested_sprite, nested_pos_x, nested_pos_y, TFT_BLACK);
+  widget_bg_for_wind.pushSprite(&nested_sprite, nested_pos_x, nested_pos_y, transparent_bg ? WIDGET_BG_COLOR : TFT_BLACK);
 
   widget_bg_for_wind.deleteSprite();
 
@@ -909,12 +914,6 @@ bool MeteoWidgets::draw_meteo_forecast_widget(int scr_x_pos, int scr_y_pos, floa
 
   if (valid)
   {
-    // Draw wind widget first
-    if (!draw_wind_widget(wind_speed, wind_dir, widget_bg_for_sprite, WIDGET_FOR_W - WIDGET_FOR_WIND_W, TEMP_FOR_SPRITE_H - 5))
-    {
-      ESP_LOGW("WIDGET", "draw_wind_widget failed in forecast widget");
-    }
-
     // Create weather icon sprite with heap check (128x128 = 32KB)
     if (!sprite_128.createSprite(ICON_WH, ICON_WH))
     {
@@ -928,6 +927,13 @@ bool MeteoWidgets::draw_meteo_forecast_widget(int scr_x_pos, int scr_y_pos, floa
       if (draw_png_2_sprite(strname, sprite_128, true))
         sprite_128.pushSprite(&widget_bg_for_sprite, 0, 0, TFT_BLACK);
       sprite_128.deleteSprite();
+    }
+
+    // Draw wind after the weather icon so the alpha-blended PNG does not cover it;
+    // key out the wind background to keep the right part of the clouds visible.
+    if (!draw_wind_widget(wind_speed, wind_dir, widget_bg_for_sprite, WIDGET_FOR_W - WIDGET_FOR_WIND_W, TEMP_FOR_SPRITE_H - 5, true))
+    {
+      ESP_LOGW("WIDGET", "draw_wind_widget failed in forecast widget");
     }
 
     // Create temperature sprite with heap check

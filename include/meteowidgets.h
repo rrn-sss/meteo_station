@@ -515,9 +515,10 @@ private:
    * @param nested_sprite Спрайт для вложенного рисования
    * @param nested_pos_x Позиция X внутри спрайта
    * @param nested_pos_y Позиция Y внутри спрайта
+   * @param transparent_bg Наложить на фон только содержимое (ключ WIDGET_BG_COLOR)
    * @return true при успехе, false при ошибке
    */
-  bool draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::LGFX_Sprite &nested_sprite, uint16_t nested_pos_x, uint16_t nested_pos_y);
+  bool draw_wind_widget(float wind_speed, uint16_t wind_dir, lgfx::LGFX_Sprite &nested_sprite, uint16_t nested_pos_x, uint16_t nested_pos_y, bool transparent_bg = false);
   /**
    * @brief Получение дня недели на русском языке по дате
    * @param date Дата в формате yyyy-mm-dd
