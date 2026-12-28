@@ -23,8 +23,7 @@ public:
     enum Type : uint8_t
     {
       NONE = 0,
-      DISCOVER = 1,
-      OPEN = 2
+      AP = 1
     };
     Type type = NONE;
     char nonce[17] = {0};

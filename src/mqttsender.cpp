@@ -36,35 +36,18 @@ char g_portal_cmd_topic[128] = {0};
 
 bool parse_portal_cmd(const uint8_t *payload, unsigned int len, uint8_t &type, char nonce[17])
 {
-  if (!payload)
+  if (!payload || len != 19 || memcmp(payload, "ap:", 3) != 0)
     return false;
-
-  unsigned int prefixLen = 0;
-  uint8_t cmdType = 0;
-  if (len == 25 && memcmp(payload, "discover:", 9) == 0)
-  {
-    prefixLen = 9;
-    cmdType = 1;
-  }
-  else if (len == 21 && memcmp(payload, "open:", 5) == 0)
-  {
-    prefixLen = 5;
-    cmdType = 2;
-  }
-  else
-  {
-    return false;
-  }
 
   for (unsigned int i = 0; i < 16; ++i)
   {
-    const uint8_t c = payload[prefixLen + i];
+    const uint8_t c = payload[3 + i];
     if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
       return false;
     nonce[i] = static_cast<char>(c);
   }
   nonce[16] = '\0';
-  type = cmdType;
+  type = 1;
   return true;
 }
 } // namespace
@@ -203,7 +186,7 @@ bool MqttSender::takePortalCommand(PortalCommand &out)
   if (!hasCmd)
     return false;
 
-  validType = (slot.type == PortalCommand::DISCOVER || slot.type == PortalCommand::OPEN);
+  validType = (slot.type == PortalCommand::AP);
   out.type = validType ? static_cast<PortalCommand::Type>(slot.type) : PortalCommand::NONE;
   memcpy(out.nonce, slot.nonce, sizeof(out.nonce));
   out.nonce[sizeof(out.nonce) - 1] = '\0';

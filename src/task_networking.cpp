@@ -7,38 +7,12 @@
 #include "tasks_common.h"
 #include "webportal.h"
 #include <WiFi.h>
-#include <WiFiUdp.h>
 #include <esp_log.h>
 #include <time.h>
 
 static NetProcessor net(xQueue); // объект NetProcessor, владеющий WebConfig, OpenMeteo и MqttSender
 
 static const char *TAG = "NETWORKING";
-
-static const uint16_t PORTAL_UDP_PORT = 4210;
-
-// Широковещательное UDP-уведомление о состоянии LAN-портала (для Android-приложения)
-static void send_portal_udp(const char *kind, const char *nonce)
-{
-  char msg[64];
-  snprintf(msg, sizeof(msg), "tag78.meteo:%s:%s", kind, nonce);
-
-  WiFiUDP udp;
-  if (!udp.begin(0))
-  {
-    ESP_LOGW(TAG, "Portal UDP begin failed");
-    return;
-  }
-
-  for (int i = 0; i < 3; ++i)
-  {
-    udp.beginPacket(IPAddress(255, 255, 255, 255), PORTAL_UDP_PORT);
-    udp.write((const uint8_t *)msg, strlen(msg));
-    udp.endPacket();
-    vTaskDelay(pdMS_TO_TICKS(30));
-  }
-  udp.stop();
-}
 
 // Применить координаты и смещение GMT из конфигурации к OpenMeteo
 static void apply_openmeteo_config(OpenMeteo *openMeteo, const PrjCfgData &cfg)
@@ -174,58 +148,66 @@ void task_networking_exec(void *pvParameters)
     {
       net.mqttSender.loop(cfg);
 
-      // Обработка команд LAN-веб-портала, полученных по MQTT
-      bool portal_started = false;
+      // Обработка MQTT-команды поднять штатный открытый AP-портал станции
+      bool apPortalRequested = false;
       MqttSender::PortalCommand pcmd;
       while (net.mqttSender.takePortalCommand(pcmd))
       {
-        if (pcmd.type == MqttSender::PortalCommand::DISCOVER)
+        if (pcmd.type == MqttSender::PortalCommand::AP)
         {
-          char ack[32];
-          snprintf(ack, sizeof(ack), "discover:%s", pcmd.nonce);
-          net.mqttSender.publishPortalAck(cfg, ack);
-          send_portal_udp("discover", pcmd.nonce);
-        }
-        else if (pcmd.type == MqttSender::PortalCommand::OPEN)
-        {
-          if (webConfig->startWebPortal())
-          {
-            send_portal_udp("ready", pcmd.nonce);
-            portal_started = true;
-          }
-          else
-          {
-            ESP_LOGW(TAG, "Web portal open failed");
-          }
+          apPortalRequested = true;
           break;
         }
       }
 
-      if (portal_started)
+      if (apPortalRequested)
       {
-        ESP_LOGI(TAG, "Web portal active: networking paused");
-        xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
-        net.mqttSender.disconnect();
-        bool portalActive = true;
-        while (portalActive)
-        {
-          portalActive = webConfig->serviceWebPortal();
-          if (portalActive)
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        webConfig->stopWebPortal();
-        if (webConfig->get_config(cfg))
-        {
-          apply_openmeteo_config(openMeteo, cfg);
-          if (WiFi.status() == WL_CONNECTED)
+        char ack[20];
+        snprintf(ack, sizeof(ack), "ap:%s", pcmd.nonce);
+        const WebConfig::ApPortalResult apResult = webConfig->startApPortal([&cfg, &ack]() -> bool {
+          for (uint8_t attempt = 0; attempt < 3; ++attempt)
           {
-            if (!net.configureNTPFromConfig())
-              ESP_LOGW(TAG, "NTP configuration/sync failed");
+            if (!net.mqttSender.connected())
+              break;
+            if (net.mqttSender.publishPortalAck(cfg, ack))
+            {
+              xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
+              net.mqttSender.disconnect();
+              ESP_LOGI(TAG, "AP portal: MQTT paused");
+              return true;
+            }
+            if (attempt < 2)
+              vTaskDelay(pdMS_TO_TICKS(100));
           }
+          ESP_LOGE(TAG, "AP portal: ack publish failed");
+          return false;
+        });
+        switch (apResult)
+        {
+        case WebConfig::ApPortalResult::START_FAILED:
+          ESP_LOGE(TAG, "AP portal: start or AP verification failed");
+          xLastWakeTime = xTaskGetTickCount();
+          break;
+        case WebConfig::ApPortalResult::ACK_FAILED:
+          ESP_LOGE(TAG, "AP portal: ack publish failed, AP closed");
+          xLastWakeTime = xTaskGetTickCount();
+          break;
+        case WebConfig::ApPortalResult::COMPLETED:
+          if (webConfig->get_config(cfg))
+          {
+            apply_openmeteo_config(openMeteo, cfg);
+            if (WiFi.status() == WL_CONNECTED)
+            {
+              if (!net.configureNTPFromConfig())
+                ESP_LOGW(TAG, "NTP configuration/sync failed");
+            }
+          }
+          net.mqttSender.disconnect();
+          xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
+          xLastWakeTime = xTaskGetTickCount();
+          ESP_LOGI(TAG, "AP portal exited: networking/MQTT resumed");
+          break;
         }
-        net.mqttSender.disconnect();
-        xLastWakeTime = xTaskGetTickCount();
-        ESP_LOGI(TAG, "Web portal stopped: networking resumed");
         continue;
       }
 

@@ -13,7 +13,6 @@
 #include "cfg_validate.h"
 #include "common.h"
 #include "nvscfg.h"
-#include <WiFiUdp.h>
 #include <atomic>
 
 // флаг для сохранения данных
@@ -21,7 +20,6 @@ std::atomic<bool> shouldSaveConfig{false};
 static const char *TAG = "WM";
 
 constexpr int PORTAL_TIMEOUT_SEC = 120;
-static constexpr unsigned long WEB_PORTAL_IDLE_TIMEOUT_MS = 300000UL;
 
 // Flag: portal page title (document title)
 static const char PORTAL_TITLE[] = "Tag78.meteo";
@@ -938,10 +936,6 @@ static const char PORTAL_HEAD[] PROGMEM = R"rawliteral(
   }
 
   function init(){
-    var wmLastPing=0;
-    function wmPingActivity(){var t=Date.now(); if(t-wmLastPing<10000) return; wmLastPing=t; try{fetch('/wmactivity',{cache:'no-store'}).catch(function(){});}catch(e){}}
-    var wmEvs=['pointerdown','keydown','input','change','submit'];
-    for(var wmI=0;wmI<wmEvs.length;wmI++) document.addEventListener(wmEvs[wmI],wmPingActivity,true);
     if(document.documentElement) document.documentElement.className+=' wm-js';
     var wrap=document.querySelector('.wrap');
     if(!wrap) return;
@@ -1121,6 +1115,7 @@ void WebConfig::process_autoconnect_or_config(bool f_on_demand)
     wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
     wm.setDebugOutput(false);
     wm.setConfigPortalBlocking(true); // AP-портал остаётся блокирующим, как раньше
+    wm.setWebPortalClientCheck(true); // сохранить прежнее поведение первичной настройки
     wm.startConfigPortal("MeteoStation-AP");
   }
 
@@ -1146,95 +1141,96 @@ void WebConfig::process_autoconnect_or_config(bool f_on_demand)
   }
 }
 
-// Запуск LAN-веб-портала в STA-режиме (HTTP :80)
-bool WebConfig::startWebPortal()
+// Запуск штатной открытой AP-точки доступа станции (блокирующий режим)
+WebConfig::ApPortalResult WebConfig::startApPortal(const std::function<bool()> &onApStarted)
 {
   if (wm.getConfigPortalActive() || wm.getWebPortalActive())
   {
-    ESP_LOGW(TAG, "Web portal already active");
-    return false;
+    ESP_LOGW(TAG, "AP portal: portal already active");
+    shouldSaveConfig = false;
+    return ApPortalResult::START_FAILED;
+  }
+
+  // Исключить унаследованный AP от предыдущего портала
+  if ((WiFi.getMode() & WIFI_AP) != 0)
+  {
+    WiFi.softAPdisconnect(true);
+    if ((WiFi.getMode() & WIFI_AP) != 0)
+    {
+      ESP_LOGE(TAG, "AP portal: failed to release inherited AP");
+      shouldSaveConfig = false;
+      return ApPortalResult::START_FAILED;
+    }
   }
 
   PrjCfgData cfg;
   get_config(cfg);
+
   load_params_from_config(cfg);
   apply_custom_ui();
   wm.setSaveParamsCallback(saveConfigCallback);
   wm.setDebugOutput(false);
   shouldSaveConfig = false;
-  wm.setConfigPortalBlocking(false); // в web-портале неудачное сохранение Wi-Fi не должно отключать STA
-  wm.startWebPortal();
-  if (!wm.getWebPortalActive())
+  wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
+  wm.setConfigPortalBlocking(true);
+  wm.setWebPortalClientCheck(false);
+  wm.setAPClientCheck(false);
+
+  bool apVerified = false;
+  bool ackPublished = false;
+  wm.setAPCallback([this, &onApStarted, &apVerified, &ackPublished](WiFiManager *) {
+    if ((WiFi.getMode() & WIFI_AP) == 0 ||
+        WiFi.softAPSSID() != "MeteoStation-AP" ||
+        WiFi.softAPIP() != IPAddress(192, 168, 4, 1))
+    {
+      ESP_LOGE(TAG, "AP portal: verification failed");
+      wm.stopConfigPortal();
+      return;
+    }
+    apVerified = true;
+    ESP_LOGI(TAG, "AP portal started");
+    if (!onApStarted || !onApStarted())
+    {
+      ESP_LOGE(TAG, "AP portal: ack publish failed, stopping portal");
+      wm.stopConfigPortal();
+      return;
+    }
+    ackPublished = true;
+  });
+
+  wm.startConfigPortal("MeteoStation-AP", NULL);
+  wm.setAPCallback(nullptr);
+
+  if (!apVerified)
   {
-    ESP_LOGE(TAG, "Failed to start web portal");
-    return false;
+    ESP_LOGE(TAG, "AP portal: start or AP verification failed");
+    shouldSaveConfig = false;
+    return ApPortalResult::START_FAILED;
+  }
+  if (!ackPublished)
+  {
+    ESP_LOGE(TAG, "AP portal: verification failed or ack not published");
+    shouldSaveConfig = false;
+    return ApPortalResult::ACK_FAILED;
   }
 
-  web_portal_last_activity_ms = millis();
-  if (wm.server)
+  // Прочитать обновлённые параметры из WiFiManager (после портала)
+  read_params_into_config(cfg);
+
+  const CfgValidate::Error verr = CfgValidate::check(cfg);
+  if (verr)
   {
-    wm.server->on("/wmactivity", HTTP_GET, [this]() {
-      web_portal_last_activity_ms = millis();
-      if (wm.server)
-        wm.server->send(204, "text/plain", "");
-    });
-  }
-
-  ESP_LOGI(TAG, "Web portal started (STA mode)");
-  return true;
-}
-
-// Обслуживание LAN-веб-портала: true пока портал активен
-bool WebConfig::serviceWebPortal()
-{
-  bool connected = wm.process();
-
-  if (shouldSaveConfig)
-  {
-    PrjCfgData cfg;
-    get_config(cfg);
-    read_params_into_config(cfg);
-    const CfgValidate::Error verr = CfgValidate::check(cfg);
-    if (verr)
-    {
-      ESP_LOGE(TAG, "Config not saved, field '%s': %s", verr.field, verr.msg);
-    }
-    else if (!set_config(cfg))
-    {
-      ESP_LOGE(TAG, "Config not persisted to NVS; old settings will be used after reboot");
-    }
+    ESP_LOGE(TAG, "Config not saved, field '%s': %s", verr.field, verr.msg);
     shouldSaveConfig = false;
   }
-
-  if (!wm.getWebPortalActive())
-    return false;
-
-  if (connected)
+  else if (shouldSaveConfig)
   {
-    wm.stopWebPortal();
-    ESP_LOGI(TAG, "Web portal stopped after WiFi settings saved");
-    return false;
+    if (!set_config(cfg))
+      ESP_LOGE(TAG, "Config not persisted to NVS; old settings will be used after reboot");
   }
+  shouldSaveConfig = false;
 
-  if ((unsigned long)(millis() - web_portal_last_activity_ms) >= WEB_PORTAL_IDLE_TIMEOUT_MS)
-  {
-    wm.stopWebPortal();
-    ESP_LOGI(TAG, "Web portal stopped: 300s idle timeout");
-    return false;
-  }
-
-  return true;
-}
-
-void WebConfig::stopWebPortal()
-{
-  if (wm.getWebPortalActive())
-    wm.stopWebPortal();
-}
-
-bool WebConfig::isWebPortalActive()
-{
-  return wm.getWebPortalActive();
+  return ApPortalResult::COMPLETED;
 }
 
 // Get config from NVS
