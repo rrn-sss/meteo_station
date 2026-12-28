@@ -1168,7 +1168,22 @@ WebConfig::ApPortalResult WebConfig::startApPortal(const std::function<bool()> &
 
   load_params_from_config(cfg);
   apply_custom_ui();
-  wm.setSaveParamsCallback(saveConfigCallback);
+  wm.setSaveParamsCallback([this]() {
+    saveConfigCallback();
+    if (wm.server != nullptr)
+    {
+      if (wm.server->uri() == F("/wifisave"))
+      {
+        // Пустые s и p: только сохранить параметры, не менять Wi-Fi
+        if (wm.server->arg(F("s")).isEmpty() && wm.server->arg(F("p")).isEmpty())
+          wm.setBreakAfterConfig(true);
+      }
+      else if (wm.server->uri() == F("/paramsave"))
+      {
+        wm.stopConfigPortal();
+      }
+    }
+  });
   wm.setDebugOutput(false);
   shouldSaveConfig = false;
   wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
@@ -1200,6 +1215,8 @@ WebConfig::ApPortalResult WebConfig::startApPortal(const std::function<bool()> &
 
   wm.startConfigPortal("MeteoStation-AP", NULL);
   wm.setAPCallback(nullptr);
+  wm.setBreakAfterConfig(false);
+  wm.setSaveParamsCallback(saveConfigCallback);
 
   if (!apVerified)
   {
