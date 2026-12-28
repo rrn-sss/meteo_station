@@ -18,6 +18,21 @@ public:
   bool publish(const char *topic, const String &payload);
   void processing(const PrjCfgData &cfg, QueDataItem_t &qitem);
 
+  struct PortalCommand
+  {
+    enum Type : uint8_t
+    {
+      NONE = 0,
+      DISCOVER = 1,
+      OPEN = 2
+    };
+    Type type = NONE;
+    char nonce[17] = {0};
+  };
+  bool takePortalCommand(PortalCommand &out);
+  bool publishPortalAck(const PrjCfgData &cfg, const char *payload);
+  void disconnect();
+
 private:
   // Ссылка на массив очередей проекта
   QueueHandle_t (&xQueues)[_PROTASK_NUM_];

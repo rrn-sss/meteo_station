@@ -7,12 +7,69 @@
 #include "tasks_common.h"
 #include "webportal.h"
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <esp_log.h>
 #include <time.h>
 
 static NetProcessor net(xQueue); // объект NetProcessor, владеющий WebConfig, OpenMeteo и MqttSender
 
 static const char *TAG = "NETWORKING";
+
+static const uint16_t PORTAL_UDP_PORT = 4210;
+
+// Широковещательное UDP-уведомление о состоянии LAN-портала (для Android-приложения)
+static void send_portal_udp(const char *kind, const char *nonce)
+{
+  char msg[64];
+  snprintf(msg, sizeof(msg), "tag78.meteo:%s:%s", kind, nonce);
+
+  WiFiUDP udp;
+  if (!udp.begin(0))
+  {
+    ESP_LOGW(TAG, "Portal UDP begin failed");
+    return;
+  }
+
+  for (int i = 0; i < 3; ++i)
+  {
+    udp.beginPacket(IPAddress(255, 255, 255, 255), PORTAL_UDP_PORT);
+    udp.write((const uint8_t *)msg, strlen(msg));
+    udp.endPacket();
+    vTaskDelay(pdMS_TO_TICKS(30));
+  }
+  udp.stop();
+}
+
+// Применить координаты и смещение GMT из конфигурации к OpenMeteo
+static void apply_openmeteo_config(OpenMeteo *openMeteo, const PrjCfgData &cfg)
+{
+  // Координаты уходят в URL Open-Meteo строкой, поэтому передаём только
+  // нормализованные числа (защита от мусора и лишних параметров в запросе)
+  double cfg_lat = 0.0;
+  double cfg_lon = 0.0;
+  if (CfgValidate::parseDouble(cfg.latitude, -90.0, 90.0, cfg_lat) &&
+      CfgValidate::parseDouble(cfg.longitude, -180.0, 180.0, cfg_lon))
+  {
+    openMeteo->set_config(String(cfg_lat, 6), String(cfg_lon, 6));
+  }
+  else
+  {
+    ESP_LOGW(TAG, "Invalid coordinates in config (lat='%s', lon='%s'), Open-Meteo keeps default location",
+             cfg.latitude, cfg.longitude);
+  }
+
+  long gmtOffsetSec = 3 * 60 * 60;
+  long parsedGmtOffset = 0;
+  if (CfgValidate::parseLong(cfg.gmt_offset_sec, -43200, 50400, parsedGmtOffset))
+  {
+    gmtOffsetSec = parsedGmtOffset;
+  }
+  else if (cfg.gmt_offset_sec[0] != '\0')
+  {
+    ESP_LOGW(TAG, "Invalid gmt_offset_sec '%s', using default %ld", cfg.gmt_offset_sec, gmtOffsetSec);
+  }
+  openMeteo->set_gmt_offset_sec(gmtOffsetSec);
+}
 
 // Interval for sending data to NarodMon (milliseconds)
 #define NARODMON_INTERVAL_MS (5 * 60 * 1000)
@@ -43,7 +100,7 @@ void task_networking_exec(void *pvParameters)
     webConfig->process_autoconnect_or_config(false); // false = обычный режим, true = принудительный портал
   }
 
-  ESP_LOGI(TAG, "WiFi connected  IP : %s", WiFi.localIP().toString().c_str());
+  ESP_LOGI(TAG, "WiFi connected");
   ESP_LOGI(TAG, "WiFi MAC        : %s", WiFi.macAddress().c_str());
 
   PrjCfgData cfg;
@@ -57,33 +114,7 @@ void task_networking_exec(void *pvParameters)
   // реализовать вычитывание конфигурации и установку координат в OpenMeteo
   if (1) // для освобождения стека
   {
-
-    // Координаты уходят в URL Open-Meteo строкой, поэтому передаём только
-    // нормализованные числа (защита от мусора и лишних параметров в запросе)
-    double cfg_lat = 0.0;
-    double cfg_lon = 0.0;
-    if (CfgValidate::parseDouble(cfg.latitude, -90.0, 90.0, cfg_lat) &&
-        CfgValidate::parseDouble(cfg.longitude, -180.0, 180.0, cfg_lon))
-    {
-      openMeteo->set_config(String(cfg_lat, 6), String(cfg_lon, 6));
-    }
-    else
-    {
-      ESP_LOGW("NETWORKING", "Invalid coordinates in config (lat='%s', lon='%s'), Open-Meteo keeps default location",
-               cfg.latitude, cfg.longitude);
-    }
-
-    long gmtOffsetSec = 3 * 60 * 60;
-    long parsedGmtOffset = 0;
-    if (CfgValidate::parseLong(cfg.gmt_offset_sec, -43200, 50400, parsedGmtOffset))
-    {
-      gmtOffsetSec = parsedGmtOffset;
-    }
-    else if (cfg.gmt_offset_sec[0] != '\0')
-    {
-      ESP_LOGW("NETWORKING", "Invalid gmt_offset_sec '%s', using default %ld", cfg.gmt_offset_sec, gmtOffsetSec);
-    }
-    openMeteo->set_gmt_offset_sec(gmtOffsetSec);
+    apply_openmeteo_config(openMeteo, cfg);
 
     // Настроить NTP из сохранённой конфигурации (реализовано в NetProcessor)
     if (!net.configureNTPFromConfig())
@@ -142,6 +173,61 @@ void task_networking_exec(void *pvParameters)
     if (WiFi.status() == WL_CONNECTED)
     {
       net.mqttSender.loop(cfg);
+
+      // Обработка команд LAN-веб-портала, полученных по MQTT
+      bool portal_started = false;
+      MqttSender::PortalCommand pcmd;
+      while (net.mqttSender.takePortalCommand(pcmd))
+      {
+        if (pcmd.type == MqttSender::PortalCommand::DISCOVER)
+        {
+          char ack[32];
+          snprintf(ack, sizeof(ack), "discover:%s", pcmd.nonce);
+          net.mqttSender.publishPortalAck(cfg, ack);
+          send_portal_udp("discover", pcmd.nonce);
+        }
+        else if (pcmd.type == MqttSender::PortalCommand::OPEN)
+        {
+          if (webConfig->startWebPortal())
+          {
+            send_portal_udp("ready", pcmd.nonce);
+            portal_started = true;
+          }
+          else
+          {
+            ESP_LOGW(TAG, "Web portal open failed");
+          }
+          break;
+        }
+      }
+
+      if (portal_started)
+      {
+        ESP_LOGI(TAG, "Web portal active: networking paused");
+        xEventGroupClearBits(xEventGroup, BIT_MQTT_STATE_UP);
+        net.mqttSender.disconnect();
+        bool portalActive = true;
+        while (portalActive)
+        {
+          portalActive = webConfig->serviceWebPortal();
+          if (portalActive)
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        webConfig->stopWebPortal();
+        if (webConfig->get_config(cfg))
+        {
+          apply_openmeteo_config(openMeteo, cfg);
+          if (WiFi.status() == WL_CONNECTED)
+          {
+            if (!net.configureNTPFromConfig())
+              ESP_LOGW(TAG, "NTP configuration/sync failed");
+          }
+        }
+        net.mqttSender.disconnect();
+        xLastWakeTime = xTaskGetTickCount();
+        ESP_LOGI(TAG, "Web portal stopped: networking resumed");
+        continue;
+      }
 
       // Try to receive messages destined for networking (home sensor / nRF)
       QueDataItem_t qitem;

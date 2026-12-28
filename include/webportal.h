@@ -10,6 +10,10 @@ public:
 
 public:
   void process_autoconnect_or_config(bool f_on_demand);
+  bool startWebPortal();
+  bool serviceWebPortal();
+  void stopWebPortal();
+  bool isWebPortalActive();
   static bool get_config(PrjCfgData &cfg);
   bool set_config(const PrjCfgData &cfg);
 
@@ -18,6 +22,9 @@ public:
 
 private:
   void apply_custom_ui();
+  void load_params_from_config(const PrjCfgData &cfg);
+  void read_params_into_config(PrjCfgData &cfg);
+  unsigned long web_portal_last_activity_ms = 0;
 
   WiFiManager &wm;
   int timeout = 600; // время выполнения в секундах

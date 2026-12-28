@@ -4,6 +4,7 @@
 #include "tasks_common.h"
 #include <esp_log.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
 
 static const char *TAG = "MQTTSENDER";
 
@@ -19,12 +20,77 @@ bool format_mqtt_topic(char *buf, size_t buf_size, const PrjCfgData &cfg, const 
   const int written = snprintf(buf, buf_size, "%s/%s/%s", cfg.mqtt_user, cfg.mqtt_prefix, suffix);
   return written > 0 && static_cast<size_t>(written) < buf_size;
 }
+
+// Кольцевая очередь команд LAN-портала (заполняется из MQTT callback)
+struct PortalCmdSlot
+{
+  uint8_t type;
+  char nonce[17];
+};
+PortalCmdSlot portalCmdSlots[4];
+volatile uint8_t portalCmdHead = 0;
+volatile uint8_t portalCmdTail = 0;
+portMUX_TYPE portalCmdMux = portMUX_INITIALIZER_UNLOCKED;
+
+char g_portal_cmd_topic[128] = {0};
+
+bool parse_portal_cmd(const uint8_t *payload, unsigned int len, uint8_t &type, char nonce[17])
+{
+  if (!payload)
+    return false;
+
+  unsigned int prefixLen = 0;
+  uint8_t cmdType = 0;
+  if (len == 25 && memcmp(payload, "discover:", 9) == 0)
+  {
+    prefixLen = 9;
+    cmdType = 1;
+  }
+  else if (len == 21 && memcmp(payload, "open:", 5) == 0)
+  {
+    prefixLen = 5;
+    cmdType = 2;
+  }
+  else
+  {
+    return false;
+  }
+
+  for (unsigned int i = 0; i < 16; ++i)
+  {
+    const uint8_t c = payload[prefixLen + i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+      return false;
+    nonce[i] = static_cast<char>(c);
+  }
+  nonce[16] = '\0';
+  type = cmdType;
+  return true;
+}
 } // namespace
 
 // Static callback for incoming MQTT messages
 static void mqtt_callback(char *topic, byte *payload, unsigned int length)
 {
-  ESP_LOGI(TAG, "MQTT msg on %s, len=%u", topic, length);
+  if (g_portal_cmd_topic[0] == '\0' || topic == nullptr)
+    return;
+  if (strcmp(topic, g_portal_cmd_topic) != 0)
+    return;
+
+  uint8_t type = 0;
+  char nonce[17] = {0};
+  if (!parse_portal_cmd(payload, length, type, nonce))
+    return;
+
+  portENTER_CRITICAL(&portalCmdMux);
+  const uint8_t next = (portalCmdHead + 1) % 4;
+  if (next != portalCmdTail)
+  {
+    portalCmdSlots[portalCmdHead].type = type;
+    memcpy(portalCmdSlots[portalCmdHead].nonce, nonce, sizeof(nonce));
+    portalCmdHead = next;
+  }
+  portEXIT_CRITICAL(&portalCmdMux);
 }
 
 MqttSender::MqttSender(QueueHandle_t (&queue_array_ref)[_PROTASK_NUM_])
@@ -62,16 +128,29 @@ bool MqttSender::connect(const PrjCfgData &cfg)
   mqttClient.setKeepAlive(60);
   mqttClient.setCallback(mqtt_callback);
 
+  const bool cmdTopicOk = format_mqtt_topic(g_portal_cmd_topic, sizeof(g_portal_cmd_topic), cfg, "portal/cmd");
+  if (!cmdTopicOk)
+  {
+    g_portal_cmd_topic[0] = '\0';
+    ESP_LOGE(TAG, "MQTT portal command topic too long, portal commands disabled");
+  }
+
   String clientId = String("meteo_pub_") + String((uint32_t)esp_random(), HEX);
   if (mqttClient.connect(clientId.c_str(), cfg.mqtt_user, cfg.mqtt_pass))
   {
     ESP_LOGI(TAG, "Connected to MQTT broker %s", cfg.mqtt_server);
+    portENTER_CRITICAL(&portalCmdMux);
+    portalCmdHead = 0;
+    portalCmdTail = 0;
+    portEXIT_CRITICAL(&portalCmdMux);
+    if (cmdTopicOk && !mqttClient.subscribe(g_portal_cmd_topic))
+      ESP_LOGW(TAG, "Failed to subscribe to portal command topic");
     return true;
   }
   else
   {
-    ESP_LOGW(TAG, "MQTT connect failed: rc=%d (srv: %s, user: %s, pass: %s)",
-             mqttClient.state(), cfg.mqtt_server, cfg.mqtt_user, cfg.mqtt_pass);
+    ESP_LOGW(TAG, "MQTT connect failed: rc=%d (srv: %s, user: %s, pass: ***)",
+             mqttClient.state(), cfg.mqtt_server, cfg.mqtt_user);
     return false;
   }
 }
@@ -105,6 +184,59 @@ void MqttSender::loop(const PrjCfgData &cfg)
 bool MqttSender::connected()
 {
   return mqttClient.connected();
+}
+
+bool MqttSender::takePortalCommand(PortalCommand &out)
+{
+  bool hasCmd = false;
+  bool validType = false;
+  PortalCmdSlot slot{};
+  portENTER_CRITICAL(&portalCmdMux);
+  if (portalCmdHead != portalCmdTail)
+  {
+    slot = portalCmdSlots[portalCmdTail];
+    portalCmdTail = (portalCmdTail + 1) % 4;
+    hasCmd = true;
+  }
+  portEXIT_CRITICAL(&portalCmdMux);
+
+  if (!hasCmd)
+    return false;
+
+  validType = (slot.type == PortalCommand::DISCOVER || slot.type == PortalCommand::OPEN);
+  out.type = validType ? static_cast<PortalCommand::Type>(slot.type) : PortalCommand::NONE;
+  memcpy(out.nonce, slot.nonce, sizeof(out.nonce));
+  out.nonce[sizeof(out.nonce) - 1] = '\0';
+  return true;
+}
+
+bool MqttSender::publishPortalAck(const PrjCfgData &cfg, const char *payload)
+{
+  if (!mqttClient.connected())
+    return false;
+
+  char topic[sizeof(cfg.mqtt_user) + sizeof(cfg.mqtt_prefix) + sizeof("/portal/ack")];
+  if (!format_mqtt_topic(topic, sizeof(topic), cfg, "portal/ack"))
+  {
+    ESP_LOGE(TAG, "MQTT portal ack topic too long, ack skipped");
+    return false;
+  }
+
+  if (mqttClient.publish(topic, payload, false))
+  {
+    ESP_LOGI(TAG, "Published portal ack");
+    return true;
+  }
+
+  ESP_LOGW(TAG, "Failed to publish portal ack");
+  return false;
+}
+
+void MqttSender::disconnect()
+{
+  if (mqttClient.connected())
+    mqttClient.disconnect();
+  lastConnectAttemptMs = 0;
 }
 
 bool MqttSender::publish(const char *topic, const String &payload)
