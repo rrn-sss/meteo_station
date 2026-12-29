@@ -959,6 +959,70 @@ static const char PORTAL_HEAD[] PROGMEM = R"rawliteral(
   else init();
 })();
 </script>
+<script>
+/* Portal keepalive: visible page pings the lightweight /status handler every 30 s
+   so WiFiManager's web-client check extends the 120 s portal timeout. Hidden or
+   left pages stop; visibility/page restore pings immediately, one timer only. */
+(function(){
+  var pages={'/':1,'/wifi':1,'/0wifi':1,'/param':1,'/info':1};
+  if(!pages[location.pathname]) return;
+  var INTERVAL_MS=30000;
+  var timer=null, active=false, inFlight=false, ctrl=null;
+
+  function clearTimer(){
+    if(timer!==null){clearTimeout(timer);timer=null;}
+  }
+  function ping(){
+    if(inFlight) return;
+    inFlight=true;
+    var opts={cache:'no-store',credentials:'same-origin'};
+    var myCtrl=null;
+    if(typeof AbortController==='function'){
+      try{myCtrl=new AbortController();ctrl=myCtrl;opts.signal=myCtrl.signal;}catch(e){myCtrl=null;}
+    }
+    var done=function(){
+      if(ctrl===myCtrl){ctrl=null;inFlight=false;}
+    };
+    try{
+      var p=fetch('/status?_='+Date.now(),opts);
+      if(p&&p.then) p.then(done,done); else done();
+    }catch(e){done();}
+  }
+  function schedule(){
+    clearTimer();
+    if(!active) return;
+    timer=setTimeout(tick,INTERVAL_MS);
+  }
+  function tick(){
+    timer=null;
+    if(!active||document.visibilityState!=='visible') return;
+    ping();
+    schedule();
+  }
+  function stop(){
+    active=false;
+    clearTimer();
+    if(ctrl){try{ctrl.abort();}catch(e){}}
+    ctrl=null;
+    inFlight=false;
+  }
+  function start(withPing){
+    if(document.visibilityState!=='visible'||active) return;
+    active=true;
+    if(withPing) ping();
+    schedule();
+  }
+  document.addEventListener('visibilitychange',function(){
+    if(document.visibilityState==='visible') start(true); else stop();
+  });
+  window.addEventListener('pagehide',stop);
+  window.addEventListener('beforeunload',stop);
+  window.addEventListener('pageshow',function(){
+    if(document.visibilityState==='visible') start(true);
+  });
+  start(false);
+})();
+</script>
 )rawliteral";
 
 // Flag: branding header HTML injected into the portal menu (root page)
@@ -975,6 +1039,27 @@ void saveConfigCallback()
 {
   ESP_LOGI(TAG, "Should save config");
   shouldSaveConfig = true;
+}
+
+// Общий обработчик сохранения параметров для первичного и MQTT-портала
+static std::function<void()> make_save_params_callback(WiFiManager &wm)
+{
+  return [&wm]() {
+    saveConfigCallback();
+    if (wm.server != nullptr)
+    {
+      if (wm.server->uri() == F("/wifisave"))
+      {
+        // Пустые s и p: только сохранить параметры, не менять Wi-Fi
+        if (wm.server->arg(F("s")).isEmpty() && wm.server->arg(F("p")).isEmpty())
+          wm.setBreakAfterConfig(true);
+      }
+      else if (wm.server->uri() == F("/paramsave"))
+      {
+        wm.stopConfigPortal();
+      }
+    }
+  };
 }
 
 // Constructor: initialize WiFiManagerParameter members and register with WiFiManager
@@ -1111,12 +1196,14 @@ void WebConfig::process_autoconnect_or_config(bool f_on_demand)
   {
     ESP_LOGI(TAG, "Starting config portal...");
     apply_custom_ui();
-    wm.setSaveParamsCallback(saveConfigCallback);
+    wm.setSaveParamsCallback(make_save_params_callback(wm));
     wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
     wm.setDebugOutput(false);
     wm.setConfigPortalBlocking(true); // AP-портал остаётся блокирующим, как раньше
     wm.setWebPortalClientCheck(true); // сохранить прежнее поведение первичной настройки
+    wm.setAPClientCheck(false);       // не удерживать портал только по ассоциации WiFi
     wm.startConfigPortal("MeteoStation-AP");
+    wm.setBreakAfterConfig(false);    // не наследовать флаг закрытия следующему порталу
   }
 
   // Прочитать обновлённые параметры из WiFiManager (после портала)
@@ -1168,28 +1255,13 @@ WebConfig::ApPortalResult WebConfig::startApPortal(const std::function<bool()> &
 
   load_params_from_config(cfg);
   apply_custom_ui();
-  wm.setSaveParamsCallback([this]() {
-    saveConfigCallback();
-    if (wm.server != nullptr)
-    {
-      if (wm.server->uri() == F("/wifisave"))
-      {
-        // Пустые s и p: только сохранить параметры, не менять Wi-Fi
-        if (wm.server->arg(F("s")).isEmpty() && wm.server->arg(F("p")).isEmpty())
-          wm.setBreakAfterConfig(true);
-      }
-      else if (wm.server->uri() == F("/paramsave"))
-      {
-        wm.stopConfigPortal();
-      }
-    }
-  });
+  wm.setSaveParamsCallback(make_save_params_callback(wm));
   wm.setDebugOutput(false);
   shouldSaveConfig = false;
   wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
   wm.setConfigPortalBlocking(true);
-  wm.setWebPortalClientCheck(false);
-  wm.setAPClientCheck(false);
+  wm.setWebPortalClientCheck(true);
+  wm.setAPClientCheck(false);        // не удерживать портал только по ассоциации WiFi
 
   bool apVerified = false;
   bool ackPublished = false;
